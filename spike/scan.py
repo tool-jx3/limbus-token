@@ -72,6 +72,9 @@ def unityfs_payload(data: bytes) -> bytes | None:
 
 
 def scan(label: str, data: bytes, hits: dict[str, set[str]], tokens: dict[str, set[str]]) -> None:
+    if data[:4] == b"PK\x03\x04" and zipfile.is_zipfile(io.BytesIO(data)):
+        scan_zip(label, io.BytesIO(data), hits, tokens)  # an APK inside an XAPK
+        return
     blobs = [("", data)]
     if data[:8] == b"UnityFS\0":
         payload = unityfs_payload(data)
@@ -85,6 +88,37 @@ def scan(label: str, data: bytes, hits: dict[str, set[str]], tokens: dict[str, s
                 tokens.setdefault(t.group(1).decode(), set()).add(label + suffix)
         if HOST16_RE.search(blob):
             hits.setdefault("<UTF-16 limbuscompanycdn>", set()).add(label + suffix)
+
+
+def scan_zip(rel: str, source, hits: dict[str, set[str]], tokens: dict[str, set[str]]) -> None:
+    with zipfile.ZipFile(source) as z:
+        infos = z.infolist()
+        print(f"\n### Inside `{rel}` ({len(infos)} entries)\n")
+        shown = sorted(infos, key=lambda i: -i.file_size)[:25]
+        for i in shown:
+            print(f"- `{i.filename}` {i.file_size:,} bytes ({i.compress_size:,} stored)")
+        data_entries = [i for i in infos if "bin/Data/" in i.filename and i not in shown]
+        if data_entries:
+            print(f"- … and {len(data_entries)} more under bin/Data, e.g. " +
+                  ", ".join(f"`{i.filename}`" for i in data_entries[:15]))
+        groups: dict[str, list[tuple[int, zipfile.ZipInfo]]] = {}
+        for i in infos:
+            m = SPLIT_RE.match(i.filename)
+            if m:
+                groups.setdefault(m.group(1), []).append((int(m.group(2)), i))
+        grouped = {id(i) for parts in groups.values() for _, i in parts}
+        for i in infos:
+            if id(i) in grouped or i.is_dir():
+                continue
+            parts = groups.get(i.filename)
+            data = z.read(i)
+            if parts:
+                data += b"".join(z.read(pi) for _, pi in sorted(parts, key=lambda x: x[0]))
+            scan(f"{rel}!{i.filename}", data, hits, tokens)
+        for base, parts in groups.items():
+            if base not in z.namelist():
+                data = b"".join(z.read(pi) for _, pi in sorted(parts, key=lambda x: x[0]))
+                scan(f"{rel}!{base}.split*", data, hits, tokens)
 
 
 def main() -> None:
@@ -101,34 +135,7 @@ def main() -> None:
         if not zipfile.is_zipfile(p):
             scan(rel, p.read_bytes(), hits, tokens)
             continue
-        with zipfile.ZipFile(p) as z:
-            infos = z.infolist()
-            print(f"\n### Inside `{rel}` ({len(infos)} entries)\n")
-            shown = sorted(infos, key=lambda i: -i.file_size)[:25]
-            for i in shown:
-                print(f"- `{i.filename}` {i.file_size:,} bytes ({i.compress_size:,} stored)")
-            data_entries = [i for i in infos if "bin/Data/" in i.filename and i not in shown]
-            if data_entries:
-                print(f"- … and {len(data_entries)} more under bin/Data, e.g. " +
-                      ", ".join(f"`{i.filename}`" for i in data_entries[:15]))
-            groups: dict[str, list[tuple[int, zipfile.ZipInfo]]] = {}
-            for i in infos:
-                m = SPLIT_RE.match(i.filename)
-                if m:
-                    groups.setdefault(m.group(1), []).append((int(m.group(2)), i))
-            grouped = {id(i) for parts in groups.values() for _, i in parts}
-            for i in infos:
-                if id(i) in grouped or i.is_dir():
-                    continue
-                parts = groups.get(i.filename)
-                data = z.read(i)
-                if parts:
-                    data += b"".join(z.read(pi) for _, pi in sorted(parts, key=lambda x: x[0]))
-                scan(f"{rel}!{i.filename}", data, hits, tokens)
-            for base, parts in groups.items():
-                if base not in z.namelist():
-                    data = b"".join(z.read(pi) for _, pi in sorted(parts, key=lambda x: x[0]))
-                    scan(f"{rel}!{base}.split*", data, hits, tokens)
+        scan_zip(rel, p, hits, tokens)
 
     print("\n### Strings that mention the CDN\n")
     if not hits:

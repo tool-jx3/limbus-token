@@ -5,10 +5,6 @@ name: spike-google-play
 # anonymous token dispenser), and is the CDN token inside what it downloads?
 # The report is committed to spike/results/google-play.md.
 on:
-  push:
-    paths:
-      - .github/workflows/spike-google-play.yml
-      - spike/scan.py
   workflow_dispatch:
 
 permissions:
