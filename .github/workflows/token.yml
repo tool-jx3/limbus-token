@@ -69,7 +69,8 @@ jobs:
             *[!A-Za-z0-9_:.\ -]*) echo '::error::the result has characters a token, a date or a version does not have'; exit 1 ;;
           esac
           pending=false
-          reason=$(jq -r '.pending // ""' <<<"$result" | tr -s '\r\n' '  ')
+          # The reason is made one line: a line break would start a new command.
+          reason=$(jq -r '.pending // "" | gsub("[\r\n]+"; " ")' <<<"$result")
           if [ -n "$reason" ]; then
             pending=true
             echo "::warning title=The newest version is not ready yet::${reason//::/: :}"
