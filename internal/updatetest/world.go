@@ -119,8 +119,8 @@ func (w *World) serve(rw http.ResponseWriter, r *http.Request) {
 			rw.WriteHeader(w.apiStatus)
 			return
 		}
-		if w.apiEmpty {
-			return
+		if w.apiEmpty || r.URL.Query().Get("package_name") != Package {
+			return // APKPure knows no version of another app
 		}
 		rw.Write(w.apiResponse())
 	case strings.HasPrefix(r.URL.Path, "/b/XAPK/"):
@@ -129,9 +129,6 @@ func (w *World) serve(rw http.ResponseWriter, r *http.Request) {
 		for _, v := range w.versions {
 			if id(v) != name || v.NoFile {
 				continue
-			}
-			if v.Modified.IsZero() {
-				rw.Header()["Last-Modified"] = nil
 			}
 			http.ServeContent(rw, r, "", v.Modified, bytes.NewReader(w.files[name]))
 			return
