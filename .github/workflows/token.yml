@@ -1,0 +1,141 @@
+name: token
+
+# Thursdays from 02:50 to 03:20 UTC every ten minutes (the game updates at
+# about that time), and by hand: read the token of the newest version on
+# APKPure, check it against the official CDN, and publish it as status.json on
+# the status branch. A run with nothing new ends without a commit.
+#
+# A version APKPure lists but does not serve yet is a warning, not a failure:
+# a later run takes it. When the four scheduled runs all come too early, run
+# the workflow by hand.
+on:
+  schedule:
+    - cron: '50 2 * * 4'
+    - cron: '0,10,20 3 * * 4'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: token
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # A secret cannot be read in an "if": this says whether there is one.
+      HAS_DISPATCH_TOKEN: ${{ secrets.TRANSLATE_DISPATCH_TOKEN != '' }}
+      ISSUE_TITLE: token 檢查失敗
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build limbus-token
+        run: go build -o bin/limbus-token ./cmd/limbus-token
+
+      # The status branch holds status.json and nothing else. Only this
+      # workflow writes it.
+      - name: Check out the status branch
+        run: |
+          if git ls-remote --exit-code --heads origin status >/dev/null; then
+            git fetch --depth 1 origin status
+            git worktree add -B status .work/status FETCH_HEAD
+          else
+            git worktree add --orphan -b status .work/status
+          fi
+
+      - name: Update the status
+        id: update
+        run: |
+          result=$(bin/limbus-token update --status .work/status/status.json --json)
+          jq . <<<"$result"
+          changed=$(jq -r '.changed' <<<"$result")
+          written=$(jq -r '.written' <<<"$result")
+          token=$(jq -r '.token // ""' <<<"$result")
+          created_at=$(jq -r '.created_at // ""' <<<"$result")
+          version=$(jq -r '.version // ""' <<<"$result")
+          version_code=$(jq -r '.version_code // ""' <<<"$result")
+          # Every output is a line of $GITHUB_OUTPUT, and these values go into
+          # a commit message: nothing but the characters they have is let
+          # through.
+          case "$changed$written$token$created_at$version$version_code" in
+            *[!A-Za-z0-9_:.\ -]*) echo '::error::the result has characters a token, a date or a version does not have'; exit 1 ;;
+          esac
+          pending=false
+          reason=$(jq -r '.pending // ""' <<<"$result" | tr -s '\r\n' '  ')
+          if [ -n "$reason" ]; then
+            pending=true
+            echo "::warning title=The newest version is not ready yet::${reason//::/: :}"
+          fi
+          {
+            echo "changed=$changed"
+            echo "written=$written"
+            echo "pending=$pending"
+            echo "token=$token"
+            echo "created_at=$created_at"
+            echo "version=$version"
+            echo "version_code=$version_code"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push the status
+        if: steps.update.outputs.written == 'true'
+        working-directory: .work/status
+        env:
+          CHANGED: ${{ steps.update.outputs.changed }}
+          TOKEN: ${{ steps.update.outputs.token }}
+          CREATED_AT: ${{ steps.update.outputs.created_at }}
+          VERSION: ${{ steps.update.outputs.version }}
+          VERSION_CODE: ${{ steps.update.outputs.version_code }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add status.json
+          if [ "$CHANGED" = true ]; then
+            git commit -m "status: $TOKEN ($CREATED_AT)"
+          else
+            git commit -m "status: source $VERSION ($VERSION_CODE)"
+          fi
+          git push origin status
+
+      # raw.githubusercontent.com keeps a file for about five minutes: told at
+      # once, limbus-translate would still read the old token.
+      - name: Tell limbus-translate about the new token
+        if: steps.update.outputs.changed == 'true' && env.HAS_DISPATCH_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TRANSLATE_DISPATCH_TOKEN }}
+        run: |
+          sleep 360
+          gh api -X POST repos/tool-jx3/limbus-translate/dispatches -f event_type=limbus_update
+
+      # The mail GitHub sends for a failed scheduled run goes only to whoever
+      # last edited the schedule, so a failure opens an issue; one that is
+      # open already is left as it is.
+      - name: Open an issue when the run failed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title |
+            jq --arg title "$ISSUE_TITLE" '[.[] | select(.title == $title)] | length')
+          if [ "$open" = 0 ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" \
+              --body "取得 token 的 workflow 失敗了：$RUN_URL"$'\n\n'"常見原因與處理方式見 README 的「失敗時」。下一次成功執行會自動關閉這個 issue。"
+          fi
+
+      - name: Close the issue when the run succeeded
+        if: success() && steps.update.outputs.pending != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title |
+            jq -r --arg title "$ISSUE_TITLE" '.[] | select(.title == $title) | .number' |
+          while read -r number; do
+            gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "已恢復正常：$RUN_URL"
+          done

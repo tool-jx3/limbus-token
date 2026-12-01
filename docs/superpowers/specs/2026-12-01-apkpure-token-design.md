@@ -35,7 +35,7 @@
 
 ## 3. 已實測的事實
 
-2026-12-01 在這個專案的 `spike/` 與本機實測（報告在 `spike/results/`）：
+2026-12-01 以一次性的試驗（在 GitHub runner 上）與本機實測，報告在 `docs/research/2026-12-01-google-play.md` 與 `docs/research/2026-12-01-apk-mirror.md`：
 
 1. **Android 版的 token 和 Steam 版相同。** APKPure 的 1.120.0 裡是 `l20261126_CyAvkL3PNEtM8xcoews6`，1.119.1 裡是 `l20261119_4Eq_wJ8_ZGT2-Y1MVwFc`，1.119.0 裡是 `l20261112_5pAcdxbyP1RC08yIrdPw`，都與 `limbus-translate` 的 `raw` 分支同一週的 token 相同。
 2. **token 的位置。** XAPK 是一個 zip，裡面的 `UnityDataAssetPack.apk` 也是 zip；token 在它的 `assets/bin/Data/b7795fcd99db8fe4c8b47c611c67639a`（860 位元組的 Unity 序列化檔）。同一個檔還有 fmod 的 token（`downloadfmod.limbuscompanycdn.org/f20261126_…`）。看過的三個版本檔名都相同。
@@ -184,7 +184,7 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
 
 - 授權：GPL-3.0，與 `limbus-translate` 的程式碼相同（我的決定）
 - `README.md`（臺灣繁體中文）：用途、JSON 格式、網址、指令、workflow、來源與風險、檔名變了怎麼找
-- 完成時移除 `spike/` 與兩個 `spike-*.yml`；`spike/results/` 的兩份報告搬到 `docs/research/`
+- 試驗用的 `spike/` 與兩個 `spike-*.yml` 已移除，兩份報告搬到 `docs/research/`
 - 專案與 Release 名稱不使用「Claude Code」「Anthropic」
 
 ## 6. 風險
