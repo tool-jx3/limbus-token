@@ -153,7 +153,8 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
 
 `token.yml`：
 
-- 觸發：週四 02:00–07:59 UTC 每 10 分鐘（`*/10 2-7 * * 4`）；每天一次（`17 14 * * *`，抓臨時修正的版本）；手動
+- 觸發：週四 02:50–03:20 UTC 每 10 分鐘一次，共四次（`50 2 * * 4` 與 `0,10,20 3 * * 4`）；手動（`workflow_dispatch`）。排程時間是你指定的（2026-12-01）
+  - 這四次都還查不到新版本時（例如 11-26 的檔案 03:51 才放上 APKPure），當週要手動觸發一次；臨時修正的版本也是手動觸發
 - 步驟：checkout、建置、把 `status` 分支取出到 `.work/status`（不存在就建立空的 orphan 分支）、跑 `limbus-token update --status .work/status/status.json --json`、`written` 為 true 就提交並推送
   - token 變了：訊息 `status: <token> (<created_at>)`
   - 只有來源變了：訊息 `status: source <version> (<version_code>)`
@@ -190,11 +191,12 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
 
 | 風險 | 處理 |
 |---|---|
-| APKPure 上架比官方晚（目前看到 18 分鐘到一小時） | 週四每 10 分鐘檢查一次，持續六小時；每天再查一次 |
+| APKPure 上架比官方晚（目前看到 18 分鐘到一小時） | 排程只到 03:20 UTC；更晚才上架的那一週要手動觸發，或之後把排程拉長 |
 | APKPure 改 API、擋 runner 或下架這個 app | workflow 失敗，GitHub 通知；備案是 Google 帳號那條路 |
 | 內層檔名改變 | exit 1 並說明；README 有找新檔名的方法 |
 | 兩層 zip 之後改成有壓縮 | 外層壓縮了就無法用 Range 讀內層：exit 1 並說明，屆時改成整包下載 |
 | GitHub 對 60 天沒有活動的 repo 停用排程 | 每週有新 token 的提交；長期停更時要手動重新啟用 |
+| GitHub 的排程常常晚幾分鐘到幾十分鐘才開始 | 不處理；實際執行時間會比表定的晚 |
 | 排程只在預設分支上執行 | repo 目前只有開發分支 `claude/vigilant-babbage-d1c40q`，它就是預設分支，所以 `token.yml` 一推上去排程就會開始跑、開始寫 `status` 分支。之後建立 `main` 並改預設分支要由 repo 的管理者做 |
 
 ## 7. 留給實作者決定
