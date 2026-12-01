@@ -104,6 +104,20 @@ func TestParseDateInAnotherZone(t *testing.T) {
 	}
 }
 
+// TestParseDateAheadOfClock: the clock of APKPure may be ahead of ours. The
+// date of a version that is seconds in the future is still its date, and the
+// date the app was created is never taken for it.
+func TestParseDateAheadOfClock(t *testing.T) {
+	ahead := now.Add(30 * time.Second)
+	got, err := Parse(response(block(url120, expiry, ahead.Format("2006-01-02T15:04:05+00:00"), created)), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[0].Date.Equal(ahead) {
+		t.Errorf("Date = %v, want %v", got[0].Date, ahead)
+	}
+}
+
 func TestParseURLExact(t *testing.T) {
 	// Printable bytes right after the URL are not a part of it.
 	b := block(url120, expiry, "2026-11-26T03:06:58+00:00", created)

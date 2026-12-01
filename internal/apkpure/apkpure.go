@@ -21,6 +21,9 @@ import (
 // that could be read.
 var ErrNoVersions = errors.New("no version in the APKPure response")
 
+// clockSkew is how far ahead of our clock the date of a version may be.
+const clockSkew = time.Hour
+
 // maxResponse bounds how much of a response is read.
 const maxResponse = 8 << 20
 
@@ -42,7 +45,7 @@ var (
 // Parse reads a response of the version API: protobuf, of which only the
 // strings that are needed are picked out. Every version is a block that
 // starts with "version_list" and holds the download URL of its XAPK and three
-// dates: until when the URL is good (after now), the date of the version, and
+// dates: until when the URL is good (days after now), the date of the version, and
 // when the app came to APKPure. The name, the code and the size of a version
 // are in the last parameter of its URL. A block that lacks any of these is
 // left out; Parse returns ErrNoVersions when none is left.
@@ -70,9 +73,11 @@ func parseBlock(block []byte, now time.Time) (Version, bool) {
 		return Version{}, false
 	}
 	// The date of the version is the latest one that is not in the future.
+	// The date until when the URL is good is two days ahead; the date of a
+	// version may be a little ahead where the clocks differ.
 	for _, m := range datePat.FindAll(block, -1) {
 		d, err := time.Parse(time.RFC3339, string(m))
-		if err != nil || d.After(now) {
+		if err != nil || d.After(now.Add(clockSkew)) {
 			continue
 		}
 		if d = d.UTC(); d.After(v.Date) {

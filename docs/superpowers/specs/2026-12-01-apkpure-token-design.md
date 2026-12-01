@@ -39,7 +39,7 @@
 
 1. **Android 版的 token 和 Steam 版相同。** APKPure 的 1.120.0 裡是 `l20261126_CyAvkL3PNEtM8xcoews6`，1.119.1 裡是 `l20261119_4Eq_wJ8_ZGT2-Y1MVwFc`，1.119.0 裡是 `l20261112_5pAcdxbyP1RC08yIrdPw`，都與 `limbus-translate` 的 `raw` 分支同一週的 token 相同。
 2. **token 的位置。** XAPK 是一個 zip，裡面的 `UnityDataAssetPack.apk` 也是 zip；token 在它的 `assets/bin/Data/b7795fcd99db8fe4c8b47c611c67639a`（860 位元組的 Unity 序列化檔）。同一個檔還有 fmod 的 token（`downloadfmod.limbuscompanycdn.org/f20261126_…`）。看過的三個版本檔名都相同。
-3. **兩層 zip 都沒有壓縮（stored）。** 所以可以用 HTTP Range 只抓需要的部分：外層目錄、內層目錄、那一個檔。實測 7 個請求、約 45 萬位元組，不必下載整包（1.48 GB）。
+3. **兩層 zip 都沒有壓縮（stored）。** 所以可以用 HTTP Range 只抓需要的部分：外層目錄、內層目錄、那一個檔。試驗用的腳本實測 7 個請求、約 45 萬位元組；完成後的指令以 256 KiB 為單位讀取，實測 6 個請求、約 110 萬位元組。都不必下載整包（1.48 GB）。
 4. **APKPure 的版本 API。** `GET https://api.pureapk.com/m/v3/cms/app_version?hl=en-US&package_name=com.ProjectMoon.LimbusCompany`，標頭 `x-cv: 3172501`、`x-sv: 29`、`x-abis: arm64-v8a`、`x-gp: 1`（與 EFForg/apkeep 相同）。回應是二進位（protobuf），每個版本一段，以 `version_list` 開頭，裡面有下載網址與日期。
    - 下載網址：`https://download.pureapk.com/b/XAPK/<id>?…&c=2|GAME_STRATEGY|<base64>`；最後那段 base64 解開是 `dev=Project Moon&t=xapk&s=<檔案大小>&vn=<版本名稱>&vc=<版本代碼>`
    - 每段有三個日期：網址的有效期限（查詢時間加兩天）、這個版本的日期、app 建立日期
@@ -61,7 +61,7 @@
 | Google Play 匿名（goopdl、gplay-cli 用 Aurora 的發放站） | 發放站對 GitHub runner 與本機都回 403，而且營運者表明只給 Aurora Store 的使用者 |
 | Google Play 用自己的 Google 帳號（apkeep、goopdl、gplaydl） | 需要拋棄式帳號與 secret，未實測。保留為日後的備案 |
 | APKPure，整包下載 | 可行，但每次 1.5 GB |
-| **APKPure，用 Range 只抓需要的部分** | **採用。** 不用帳號，每次約 0.5 MB |
+| **APKPure，用 Range 只抓需要的部分** | **採用。** 不用帳號，每次約 1 MB |
 
 採用最後一個的理由：唯一不需要帳號又實測可行的來源；鏡像站是第三方，但 token 會對官方 CDN 驗證，拿到被改過的檔案最多是「查不到」，不會讓下游下載到假的語言包。
 
@@ -107,10 +107,13 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
    - 新 token 的日期（`l` 後面的八位數）比現有的舊：exit 1，不改檔
    - 其他：改寫 `FILE`，`changed: true`、`written: true`
 
-第 4 到 6 步失敗時分兩種（我的決定）：
+第 4 步多一個檢查（最終審查後加的）：實際讀到的檔案大小必須等於 API 對這個版本列的大小。APKPure 若在新檔放好之前先列出新版本、網址卻還送出前一版的檔，讀到的會是前一版的 token，而那個 token 驗證得過；不檢查就會把舊 token 記成新版本的。
 
-- **新版本還沒準備好**：這個版本在 API 上的日期距離現在不到 6 小時。exit 0，不改檔，輸出 `changed: false`、`written: false`、`pending: "<原因>"`，並在 Actions 記一個警告。下一次排程會再試
-- **其他**（超過 6 小時還是不行）：exit 1
+第 4 到 6 步失敗時分兩種（我的決定；範圍在最終審查後縮小）：
+
+- **新版本還沒準備好**：只限三種情況，而且這個版本在 API 上的日期距離現在不到 6 小時：下載端回 4xx（檔案還沒放上去）、讀到的檔案大小與列出的不同（還是前一版的檔）、官方 CDN 還沒有這個 token。exit 0，不改檔，輸出 `changed: false`、`written: false`、`pending: "<原因>"`，並在 Actions 記一個警告。下一次執行會再試
+- **其他一律是失敗**，不管版本多新：包裡沒有那個內層檔、檔裡沒有 token、內層 zip 被壓縮（exit 1）；網路錯誤、5xx（exit 2）。這些等也不會好，而排程的四次執行都落在 6 小時內，若也算「還沒準備好」就永遠不會報出來
+- 超過 6 小時後，上面三種「還沒準備好」的情況也是失敗：大小不同、CDN 沒有是 exit 1，下載端 4xx 是 exit 2
 
 第 1 步失敗（API 連不上或回應解析不出任何版本）一律是錯誤：連不上 exit 2，解析不出 exit 1。
 

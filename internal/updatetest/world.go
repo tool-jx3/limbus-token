@@ -33,7 +33,10 @@ type Version struct {
 	FToken   string    // "": the file names no fmod token
 	Padding  int       // extra bytes in the package, to tell two files of one version apart by size
 
-	NoFile   bool // the download answers 404
+	NoFile bool // the download answers 404
+	// Serves, if set, is the version whose package the download serves in
+	// place of this one: the version is listed before its file is there.
+	Serves   *Version
 	NoEntry  bool // the inner archive lacks Entry
 	NotOnCDN bool // the CDN does not have Token
 }
@@ -74,7 +77,11 @@ func (w *World) Set(versions ...Version) {
 	w.versions = versions
 	w.files = map[string][]byte{}
 	for _, v := range versions {
-		w.files[id(v)] = buildXAPK(v)
+		if v.Serves != nil {
+			w.files[id(v)] = buildXAPK(*v.Serves)
+		} else {
+			w.files[id(v)] = buildXAPK(v)
+		}
 	}
 }
 
@@ -138,7 +145,7 @@ func (w *World) serve(rw http.ResponseWriter, r *http.Request) {
 		w.requests["cdn"]++
 		token, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/cdn/"), "/")
 		for _, v := range w.versions {
-			if v.Token == token && !v.NotOnCDN {
+			if v.Token == token && !v.NotOnCDN && v.Serves == nil {
 				http.ServeContent(rw, r, "", time.Time{}, strings.NewReader("PK\x03\x04 a language pack"))
 				return
 			}
@@ -155,7 +162,7 @@ func (w *World) apiResponse() []byte {
 	var b bytes.Buffer
 	b.WriteString("\n\xe1\xba\x06:\xdd\xba\x06\n\x02\x10\x01\x12\x8e\x13")
 	for _, v := range w.versions {
-		meta := fmt.Sprintf("dev=Project%%20Moon&t=xapk&s=%d&vn=%s&vc=%d", len(w.files[id(v)]), v.Name, v.Code)
+		meta := fmt.Sprintf("dev=Project%%20Moon&t=xapk&s=%d&vn=%s&vc=%d", Size(v), v.Name, v.Code)
 		url := w.URL + "/b/XAPK/" + id(v) + "?_fn=TGltYnVz&k=23b9e4&c=2%7CGAME_STRATEGY%7C" + base64.RawURLEncoding.EncodeToString([]byte(meta))
 		b.WriteString("\n\x0cversion_list\x1a\xfd\x12\x12\xfa\x12\n\x0eLimbus Company\x05(\x01B\x04XAPKJ")
 		b.Write(binary.AppendUvarint(nil, uint64(len(url))))

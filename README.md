@@ -50,7 +50,7 @@
 ## 怎麼找到 token
 
 1. 問 APKPure 的版本 API，挑出 Android 版最新的一個檔（版本代碼最大的）
-2. APKPure 的檔是 XAPK，一個 zip；裡面的 `UnityDataAssetPack.apk` 也是 zip，而且兩層都沒有壓縮。所以用 HTTP Range 只讀兩層的目錄與 `assets/bin/Data/b7795fcd99db8fe4c8b47c611c67639a` 這一個檔，總共約 0.5 MB，不必下載整包（約 1.5 GB）
+2. APKPure 的檔是 XAPK，一個 zip；裡面的 `UnityDataAssetPack.apk` 也是 zip，而且兩層都沒有壓縮。所以用 HTTP Range 只讀兩層的目錄與 `assets/bin/Data/b7795fcd99db8fe4c8b47c611c67639a` 這一個檔，總共約 1 MB（6 個請求），不必下載整包（約 1.5 GB）。讀到的檔案大小必須等於 API 列的大小，確保讀的是這個版本的檔
 3. 從那個檔裡讀出 `downloadcommon.limbuscompanycdn.org/` 後面的 token
 4. 向官方 CDN 要這個 token 底下的 `localize_kr.zip` 的第一個位元組；CDN 有回應才採用
 
@@ -82,6 +82,7 @@ workflow 失敗會開一個標題是「token 檢查失敗」的 issue（已經�
 | `no CDN token in the file` | 那個檔還在，但裡面沒有 token 了。同上，找出現在放 token 的檔 |
 | `the inner archive is compressed` | 包的格式變了，不能再只讀一小段。要改成整包下載 |
 | `the CDN does not have this token` | 讀到的 token 在官方 CDN 上不存在（超過 6 小時仍然如此才算失敗） |
+| `APKPure serves another file than the version it lists` | APKPure 列出了新版本，但網址送出的是別的檔（超過 6 小時仍然如此才算失敗） |
 | `no version in the APKPure response` | APKPure 的 API 改了格式，或不再提供這個 app |
 | `HTTP 403`、`HTTP 404`、逾時 | APKPure 或官方 CDN 連不上或拒絕；通常重跑就好 |
 
@@ -107,7 +108,9 @@ l20261126_CyAvkL3PNEtM8xcoews6 (2026-11-26 03:06:58) from APKPure 1.120.0 (501)
 bin/limbus-token update --status status.json
 ```
 
-把 `status.json` 更新到最新（檔案可以不存在）。印出 `changed: …`、`unchanged: …`、`source updated: …`（同一個 token、換了來源檔）或 `pending: …`（APKPure 已列出新版本但還讀不到或驗證不過，而且這個版本出現不到 6 小時）其中一行。
+把 `status.json` 更新到最新（檔案可以不存在）。印出 `changed: …`、`unchanged: …`、`source updated: …`（同一個 token、換了來源檔）或 `pending: …`（新版本還沒準備好）其中一行。
+
+「還沒準備好」只限三種情況，而且這個版本在 APKPure 上出現不到 6 小時：下載端還沒有檔（回 4xx）、送出的還是前一版的檔（大小與列出的不同）、官方 CDN 還沒有這個 token。這時不改檔、exit 0，下一次再試。其他情況（包裡沒有那個檔、檔裡沒有 token 等）一律是失敗。
 
 兩個指令都可以加：
 

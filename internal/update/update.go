@@ -24,9 +24,15 @@ import (
 // to look (the network, a file).
 var ErrFinding = errors.New("finding")
 
+// ErrOtherFile reports that the file APKPure serves for a version is not of
+// the size the version is listed with: it is the file of another version,
+// usually the one before, while the new one is not there yet.
+var ErrOtherFile = errors.New("APKPure serves another file than the version it lists")
+
 // findings are the errors of the packages below that are findings.
 var findings = []error{
 	apkpure.ErrNoVersions,
+	ErrOtherFile,
 	xapk.ErrNoPack, xapk.ErrNoEntry, xapk.ErrCompressed,
 	token.ErrNotFound, token.ErrNotOnCDN,
 	rangefile.ErrNoRange,
@@ -56,9 +62,9 @@ type Config struct {
 	// CDN, with "{token}".
 	VerifyTemplate string
 	Now            func() time.Time
-	// PendingWindow is for how long after the date of a version a failure to
-	// read or verify its token counts as "not ready yet" rather than as an
-	// error.
+	// PendingWindow is for how long after the date of a version it counts
+	// as "not ready yet", rather than as an error, that its file is not on
+	// APKPure or its token not on the CDN.
 	PendingWindow time.Duration
 }
 
@@ -100,6 +106,11 @@ func read(ctx context.Context, cfg Config, v apkpure.Version) (Found, error) {
 	if err != nil {
 		return Found{}, fmt.Errorf("open the package of %s (%d) on APKPure: %w", v.Name, v.Code, err)
 	}
+	// The token of another version would verify just as well: what is read
+	// must be the file that was listed.
+	if f.Size() != v.Size {
+		return Found{}, fmt.Errorf("the package of %s (%d): %w: %d bytes, listed with %d", v.Name, v.Code, ErrOtherFile, f.Size(), v.Size)
+	}
 	data, err := xapk.ReadInner(f, f.Size(), cfg.Pack, cfg.Entry)
 	if err != nil {
 		return Found{}, fmt.Errorf("the package of %s (%d): %w", v.Name, v.Code, err)
@@ -112,6 +123,19 @@ func read(ctx context.Context, cfg Config, v apkpure.Version) (Found, error) {
 		return Found{}, fmt.Errorf("the token of %s (%d): %w", v.Name, v.Code, err)
 	}
 	return Found{Tokens: tokens, Version: v, FileModified: f.ModTime()}, nil
+}
+
+// notReady reports whether err is how a version looks that APKPure lists
+// before it can be used: its file is not there (the download host refuses
+// it), the file of another version is still served in its place, or the
+// official CDN does not have its token yet. Anything else (a package without
+// the file, a file without a token) is not mended by waiting.
+func notReady(err error) bool {
+	var status *rangefile.StatusError
+	if errors.As(err, &status) && status.Code >= 400 && status.Code < 500 {
+		return true
+	}
+	return errors.Is(err, ErrOtherFile) || errors.Is(err, token.ErrNotOnCDN)
 }
 
 // Latest returns the verified token of the newest version on APKPure.
@@ -159,7 +183,7 @@ func result(s status.File) Result {
 //     rewritten, so that the next update stops at the first case.
 //   - Its token is new: the file is rewritten. A token with an older date
 //     than the one in the file is an ErrFinding and is not written.
-//   - Its token cannot be read or verified and the version is younger than
+//   - The version is not ready (see notReady) and younger than
 //     cfg.PendingWindow: nothing is written and Result.Pending says why.
 //     APKPure lists a version before its file is there.
 func Update(ctx context.Context, cfg Config, statusPath string) (Result, error) {
@@ -177,7 +201,7 @@ func Update(ctx context.Context, cfg Config, statusPath string) (Result, error) 
 
 	found, err := read(ctx, cfg, v)
 	if err != nil {
-		if ctx.Err() == nil && cfg.Now().Sub(v.Date) < cfg.PendingWindow {
+		if ctx.Err() == nil && notReady(err) && cfg.Now().Sub(v.Date) < cfg.PendingWindow {
 			res := result(old)
 			res.Pending = err.Error()
 			return res, nil

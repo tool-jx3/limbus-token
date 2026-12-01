@@ -241,19 +241,79 @@ func TestUpdateSameDayToken(t *testing.T) {
 	}
 }
 
-// notReady are the three ways a version is listed before it can be used.
-func notReady(base updatetest.Version) map[string]updatetest.Version {
-	noFile, noEntry, notOnCDN := base, base, base
+// notReadyVersions are the ways a version is listed before it can be used: APKPure
+// does not have its file yet, still serves the file of the version before, or
+// the CDN does not have its token yet.
+func notReadyVersions(base updatetest.Version) map[string]updatetest.Version {
+	noFile, oldFile, notOnCDN := base, base, base
 	noFile.NoFile = true
-	noEntry.NoEntry = true
+	before := v119
+	before.Padding = 512 // another size than the listed version
+	oldFile.Serves = &before
 	notOnCDN.NotOnCDN = true
-	return map[string]updatetest.Version{"no file": noFile, "no entry": noEntry, "not on the CDN": notOnCDN}
+	return map[string]updatetest.Version{"no file": noFile, "the file of the version before": oldFile, "not on the CDN": notOnCDN}
+}
+
+// brokenVersions are the ways the package of a version is not what is expected, which
+// waiting does not mend.
+func brokenVersions(base updatetest.Version) map[string]updatetest.Version {
+	noEntry, noToken := base, base
+	noEntry.NoEntry = true
+	noToken.Token, noToken.FToken = "", ""
+	return map[string]updatetest.Version{"no entry": noEntry, "no token": noToken}
+}
+
+// TestBrokenIsNeverPending: a package without the file or without a token
+// fails at once, also on the day the version came out.
+func TestBrokenIsNeverPending(t *testing.T) {
+	fresh := v120
+	fresh.Date = now.Add(-time.Hour)
+	for name, v := range brokenVersions(fresh) {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, v119)
+			f.mustUpdate(t)
+			before := f.file(t)
+			f.Set(v119, v)
+			res, err := f.update(t)
+			if !errors.Is(err, ErrFinding) || res.Pending != "" {
+				t.Errorf("Update = %+v, %v, want ErrFinding", res, err)
+			}
+			if f.file(t) != before {
+				t.Error("the file changed")
+			}
+		})
+	}
+}
+
+// TestOldFileIsNotTaken: APKPure lists the new version while its URL still
+// serves the package of the version before. The token of that package is a
+// real one and would verify; it must not be recorded as the new version's.
+func TestOldFileIsNotTaken(t *testing.T) {
+	before := v119
+	before.Padding = 512
+	listed := v120
+	listed.Date = now.Add(-7 * time.Hour) // past the window: an error, not pending
+	listed.Serves = &before
+	f := setup(t, v119)
+	f.mustUpdate(t)
+	old := f.file(t)
+	f.Set(v119, listed)
+	res, err := f.update(t)
+	if !errors.Is(err, ErrFinding) {
+		t.Errorf("Update = %+v, %v, want ErrFinding", res, err)
+	}
+	if f.file(t) != old {
+		t.Errorf("the status file was rewritten from the wrong package:\n%s", f.file(t))
+	}
+	if got, err := Latest(context.Background(), f.cfg); !errors.Is(err, ErrFinding) {
+		t.Errorf("Latest = %+v, %v, want ErrFinding", got, err)
+	}
 }
 
 func TestPending(t *testing.T) {
 	fresh := v120
 	fresh.Date = now.Add(-time.Hour)
-	for name, v := range notReady(fresh) {
+	for name, v := range notReadyVersions(fresh) {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t, v119)
 			f.mustUpdate(t)
@@ -299,7 +359,7 @@ func TestPendingWithoutStatus(t *testing.T) {
 func TestNotPendingAfterWindow(t *testing.T) {
 	old := v120
 	old.Date = now.Add(-7 * time.Hour)
-	for name, v := range notReady(old) {
+	for name, v := range notReadyVersions(old) {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t, v119)
 			f.mustUpdate(t)
@@ -309,6 +369,7 @@ func TestNotPendingAfterWindow(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Update = %+v, want an error", res)
 			}
+			// A download that answers 404 is a failure to look, not a finding.
 			if wantFinding := name != "no file"; errors.Is(err, ErrFinding) != wantFinding {
 				t.Errorf("Update = %v; is a finding: %v, want %v", err, !wantFinding, wantFinding)
 			}
