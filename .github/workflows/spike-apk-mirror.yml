@@ -1,0 +1,97 @@
+name: spike-apk-mirror
+
+# Throwaway experiment, not the final design. Two questions:
+# 1. Is the CDN token inside the Android package at all, and is it the token
+#    the Steam build has? The package comes from an APK mirror (APKPure, with
+#    apkeep), because Aurora's anonymous dispenser refuses GitHub runners.
+# 2. Does Steam really refuse an anonymous download of the game?
+# The report is committed to spike/results/apk-mirror.md.
+on:
+  push:
+    paths:
+      - .github/workflows/spike-apk-mirror.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PACKAGE: com.ProjectMoon.LimbusCompany
+      STEAM_APP: '1973530'
+      KNOWN_TOKEN: l20261126_CyAvkL3PNEtM8xcoews6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install tools
+        run: |
+          set +e
+          pip install lz4
+          mkdir -p tools out dl/apk dl/steam
+          curl -fsSL -o tools/apkeep https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu
+          chmod +x tools/apkeep
+          curl -fsSL -o tools/dd.zip https://github.com/SteamRE/DepotDownloader/releases/latest/download/DepotDownloader-linux-x64.zip
+          unzip -q tools/dd.zip -d tools/dd
+          chmod +x tools/dd/DepotDownloader
+          ls -la tools tools/dd
+      - name: Probe
+        run: |
+          set +e
+          run() { # name, command...
+            local name="$1"; shift
+            local start=$SECONDS
+            timeout 1200 "$@" > "out/$name.log" 2>&1 < /dev/null
+            echo "$? $((SECONDS - start))" > "out/$name.status"
+          }
+          run apkeep-version tools/apkeep --version
+          run apkpure-list tools/apkeep -a "$PACKAGE" -d apk-pure -l
+          run apkpure-download tools/apkeep -a "$PACKAGE" -d apk-pure dl/apk
+          run steam-anonymous tools/dd/DepotDownloader -app "$STEAM_APP" -os windows -manifest-only -dir dl/steam
+          df -h . | tail -1
+      - name: Scan and report
+        if: always()
+        run: |
+          set +e
+          {
+            echo "# APK mirror and anonymous Steam experiment"
+            echo
+            echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, $(date -u +%Y-%m-%dT%H:%M:%SZ), commit $GITHUB_SHA."
+            echo
+            echo "## Commands"
+            for name in apkeep-version apkpure-list apkpure-download steam-anonymous; do
+              read -r code secs < "out/$name.status"
+              echo
+              echo "### $name: exit $code, ${secs}s"
+              echo
+              echo '```'
+              tail -n 60 "out/$name.log" | cut -c1-400
+              echo '```'
+            done
+            echo
+            echo "## Files from Steam"
+            echo
+            find dl/steam -type f -not -path '*/.DepotDownloader/*' | head -20 | while read -r f; do
+              echo "- \`$f\` $(stat -c %s "$f") bytes"
+            done
+            grep -h -i -E 'resources\.assets|Total (files|size)|Manifest ID|Depot ID' -r dl/steam 2>/dev/null | head -20 | sed 's/^/    /'
+            echo
+            echo "## Android package"
+            echo
+            python spike/scan.py dl/apk "$KNOWN_TOKEN" 2>&1
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Commit the report
+        if: always()
+        run: |
+          mkdir -p spike/results
+          cp report.md spike/results/apk-mirror.md
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add spike/results/apk-mirror.md
+          git commit -m 'spike: APK mirror experiment report' || exit 0
+          git push
