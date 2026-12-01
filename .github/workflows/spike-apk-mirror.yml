@@ -50,7 +50,10 @@ jobs:
           }
           run apkeep-version tools/apkeep --version
           run apkpure-list tools/apkeep -a "$PACKAGE" -d apk-pure -l
-          run apkpure-download tools/apkeep -a "$PACKAGE" -d apk-pure dl/apk
+          # apkeep asks for this flag because APKPure has distributed modified
+          # apps. Nothing downloaded here is installed or run: the files are
+          # only searched for strings.
+          run apkpure-download tools/apkeep -a "$PACKAGE" -d apk-pure -o 'acknowledge_dangers=true,arch=arm64-v8a' dl/apk
           run steam-anonymous tools/dd/DepotDownloader -app "$STEAM_APP" -os windows -manifest-only -dir dl/steam
           df -h . | tail -1
       - name: Scan and report
