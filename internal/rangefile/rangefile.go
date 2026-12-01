@@ -21,6 +21,10 @@ var ErrNoRange = errors.New("the server does not serve byte ranges")
 // ErrTooMuch reports that a read would fetch more than Options.MaxBytes.
 var ErrTooMuch = errors.New("more bytes requested than the limit allows")
 
+// ErrChanged reports that the file is no longer of the size it had when it
+// was opened: it was replaced, and what was read before is of another file.
+var ErrChanged = errors.New("the file changed while it was read")
+
 // StatusError is an answer of the server that is neither the range nor the
 // whole file.
 type StatusError struct {
@@ -148,8 +152,12 @@ func (f *File) fetch(first, last int64) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	want := fmt.Sprintf("bytes %d-%d/", first, last)
-	if got := resp.Header.Get("Content-Range"); !strings.HasPrefix(got, want) {
+	got := resp.Header.Get("Content-Range")
+	if !strings.HasPrefix(got, want) {
 		return nil, fmt.Errorf("asked for %s, the server answered with Content-Range %q", strings.TrimSuffix(want, "/"), got)
+	}
+	if total := strings.TrimPrefix(got, want); total != strconv.FormatInt(f.size, 10) {
+		return nil, fmt.Errorf("%w: it was %d bytes, now %s", ErrChanged, f.size, total)
 	}
 	data := make([]byte, n)
 	read, err := io.ReadFull(resp.Body, data)

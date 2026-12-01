@@ -1,18 +1,25 @@
 name: token
 
-# Thursdays from 02:50 to 03:20 UTC every ten minutes (the game updates at
-# about that time), and by hand: read the token of the newest version on
-# APKPure, check it against the official CDN, and publish it as status.json on
-# the status branch. A run with nothing new ends without a commit.
+# Thursdays from 02:50 to 04:10 UTC every ten minutes (the game updates at
+# about 03:00 and APKPure has had the new version up to an hour later), and by
+# hand: read the token of the newest version on APKPure, check it against the
+# official CDN, and publish it as status.json on the status branch. A run with
+# nothing new ends without a commit.
 #
 # A version APKPure lists but does not serve yet is a warning, not a failure:
-# a later run takes it. When the four scheduled runs all come too early, run
-# the workflow by hand.
+# a later run takes it. When the scheduled runs all come too early, run the
+# workflow by hand.
 on:
   schedule:
     - cron: '50 2 * * 4'
-    - cron: '0,10,20 3 * * 4'
+    - cron: '*/10 3 * * 4'
+    - cron: '0,10 4 * * 4'
   workflow_dispatch:
+    inputs:
+      notify:
+        description: 'Tell limbus-translate about the token even if it did not change (needs the secret TRANSLATE_DISPATCH_TOKEN)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -30,6 +37,7 @@ jobs:
       # A secret cannot be read in an "if": this says whether there is one.
       HAS_DISPATCH_TOKEN: ${{ secrets.TRANSLATE_DISPATCH_TOKEN != '' }}
       ISSUE_TITLE: token 檢查失敗
+      NOTIFY_ISSUE_TITLE: 通知 limbus-translate 失敗
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
@@ -41,21 +49,41 @@ jobs:
         run: go build -o bin/limbus-token ./cmd/limbus-token
 
       # The status branch holds status.json and nothing else. Only this
-      # workflow writes it.
+      # workflow writes it. ls-remote exits with 2 when origin has no such
+      # branch; any other failure is not taken for that.
       - name: Check out the status branch
         run: |
-          if git ls-remote --exit-code --heads origin status >/dev/null; then
-            git fetch --depth 1 origin status
-            git worktree add -B status .work/status FETCH_HEAD
-          else
-            git worktree add --orphan -b status .work/status
-          fi
+          found=0
+          git ls-remote --exit-code --heads origin status >/dev/null || found=$?
+          case "$found" in
+            0)
+              git fetch --depth 1 origin status
+              git worktree add -B status .work/status FETCH_HEAD
+              ;;
+            2)
+              git worktree add --orphan -b status .work/status
+              ;;
+            *)
+              echo "::error::could not ask origin for its branches: git ls-remote exited with $found"
+              exit 1
+              ;;
+          esac
 
       - name: Update the status
         id: update
         run: |
-          result=$(bin/limbus-token update --status .work/status/status.json --json)
-          jq . <<<"$result"
+          # What limbus-token prints holds text from APKPure (a version name,
+          # the reason of a failure): while it is printed, no line of the log
+          # is read as a workflow command.
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          status=0
+          result=$(bin/limbus-token update --status .work/status/status.json --json) || status=$?
+          printf '%s\n' "$result"
+          echo "::$stop::"
+          if [ "$status" != 0 ]; then
+            exit "$status"
+          fi
           changed=$(jq -r '.changed' <<<"$result")
           written=$(jq -r '.written' <<<"$result")
           token=$(jq -r '.token // ""' <<<"$result")
@@ -105,21 +133,53 @@ jobs:
           fi
           git push origin status
 
-      # raw.githubusercontent.com keeps a file for about five minutes: told at
-      # once, limbus-translate would still read the old token.
-      - name: Tell limbus-translate about the new token
-        if: steps.update.outputs.changed == 'true' && env.HAS_DISPATCH_TOKEN == 'true'
+      - name: Say that limbus-translate cannot be told
+        if: inputs.notify && env.HAS_DISPATCH_TOKEN != 'true'
+        run: echo "::warning::notify was asked for, but the secret TRANSLATE_DISPATCH_TOKEN is not set - limbus-translate was not told"
+
+      # After a new token: raw.githubusercontent.com keeps a file for about
+      # five minutes, and told at once limbus-translate would still read the
+      # old token. A run by hand with "notify" tells it again without waiting.
+      - name: Tell limbus-translate about the token
+        id: dispatch
+        if: env.HAS_DISPATCH_TOKEN == 'true' && (steps.update.outputs.changed == 'true' || inputs.notify)
         env:
           GH_TOKEN: ${{ secrets.TRANSLATE_DISPATCH_TOKEN }}
+          CHANGED: ${{ steps.update.outputs.changed }}
         run: |
-          sleep 360
-          gh api -X POST repos/tool-jx3/limbus-translate/dispatches -f event_type=limbus_update
+          if [ "$CHANGED" = true ]; then
+            sleep 360
+          fi
+          for attempt in 1 2 3; do
+            if gh api -X POST repos/tool-jx3/limbus-translate/dispatches -f event_type=limbus_update; then
+              echo "limbus-translate was told (attempt $attempt)"
+              exit 0
+            fi
+            echo "attempt $attempt failed"
+            sleep 20
+          done
+          exit 1
+
+      # The token is published, but limbus-translate does not know. A later
+      # run finds nothing new and would not tell it either, so this issue is
+      # closed only by a run that did tell it.
+      - name: Open an issue when limbus-translate could not be told
+        if: failure() && steps.dispatch.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title |
+            jq --arg title "$NOTIFY_ISSUE_TITLE" '[.[] | select(.title == $title)] | length')
+          if [ "$open" = 0 ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$NOTIFY_ISSUE_TITLE" \
+              --body "新的 token 已經寫進 status 分支，但通知 limbus-translate 失敗了：$RUN_URL"$'\n\n'"常見原因是 secret TRANSLATE_DISPATCH_TOKEN 過期或權限不足。修好後手動執行這個 workflow 並勾選 notify；通知成功時會自動關閉這個 issue。也可以直接手動執行 limbus-translate 的 update workflow。"
+          fi
 
       # The mail GitHub sends for a failed scheduled run goes only to whoever
       # last edited the schedule, so a failure opens an issue; one that is
       # open already is left as it is.
       - name: Open an issue when the run failed
-        if: failure()
+        if: failure() && steps.dispatch.outcome != 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -139,4 +199,15 @@ jobs:
             jq -r --arg title "$ISSUE_TITLE" '.[] | select(.title == $title) | .number' |
           while read -r number; do
             gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "已恢復正常：$RUN_URL"
+          done
+
+      - name: Close the issue when limbus-translate was told
+        if: success() && steps.dispatch.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title |
+            jq -r --arg title "$NOTIFY_ISSUE_TITLE" '.[] | select(.title == $title) | .number' |
+          while read -r number; do
+            gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "已通知 limbus-translate：$RUN_URL"
           done

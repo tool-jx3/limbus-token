@@ -61,6 +61,7 @@ func serve(t *testing.T, content []byte) *server {
 		case "/file":
 			s.ranges = append(s.ranges, r.Header.Get("Range"))
 			sig, expire, noRange, missing, last := r.URL.Query().Get("sig"), s.expire, s.noRange, s.missing, fmt.Sprint(s.sig)
+			content := s.content
 			s.mu.Unlock()
 			switch {
 			case missing:
@@ -68,10 +69,10 @@ func serve(t *testing.T, content []byte) *server {
 			case expire && sig != last:
 				http.Error(w, "expired", http.StatusForbidden)
 			case noRange:
-				w.Header().Set("Content-Length", fmt.Sprint(len(s.content)))
-				countingWriter{w, s}.Write(s.content)
+				w.Header().Set("Content-Length", fmt.Sprint(len(content)))
+				countingWriter{w, s}.Write(content)
 			default:
-				http.ServeContent(countingWriter{w, s}, r, "", modTime, bytes.NewReader(s.content))
+				http.ServeContent(countingWriter{w, s}, r, "", modTime, bytes.NewReader(content))
 			}
 		default:
 			s.mu.Unlock()
@@ -272,6 +273,22 @@ func TestNoRangeLater(t *testing.T) {
 	s.mu.Unlock()
 	if _, err := f.ReadAt(make([]byte, 10), 1<<20); !errors.Is(err, ErrNoRange) {
 		t.Errorf("ReadAt = %v, want ErrNoRange", err)
+	}
+}
+
+// TestFileChanged: the file is replaced by one of another size after it was
+// opened. Bytes of two files must not be mixed.
+func TestFileChanged(t *testing.T) {
+	s := serve(t, random(100_000))
+	f := open(t, s, "/file", Options{BlockSize: 4096})
+	if _, err := f.ReadAt(make([]byte, 10), 0); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.content = random(90_000)
+	s.mu.Unlock()
+	if _, err := f.ReadAt(make([]byte, 10), 50_000); !errors.Is(err, ErrChanged) {
+		t.Errorf("ReadAt after the file was replaced = %v, want ErrChanged", err)
 	}
 }
 

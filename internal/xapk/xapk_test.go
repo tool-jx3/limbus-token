@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"strings"
@@ -119,6 +120,27 @@ func TestEntryTooLarge(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "2097152") {
 		t.Errorf("the error %q does not give the size", err)
+	}
+}
+
+// TestZip64: an archive with more than 65535 files has the zip64 records at
+// its end. Both the package and the inner archive may be such.
+func TestZip64(t *testing.T) {
+	many := func(prefix string, last file) []file {
+		files := make([]file, 0, 66001)
+		for i := range 66000 {
+			files = append(files, file{fmt.Sprintf("%s/%05d", prefix, i), zip.Store, []byte{byte(i)}})
+		}
+		return append(files, last)
+	}
+	inner := makeZip(t, many("assets/bin/Data", file{entry, zip.Store, want})...)
+	outer := makeZip(t, many("splits", file{pack, zip.Store, inner})...)
+	if !bytes.Contains(outer[len(outer)-200:], []byte("PK\x06\x06")) {
+		t.Fatal("the test archive has no zip64 record")
+	}
+	got, err := read(outer, pack, entry)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Errorf("ReadInner of zip64 archives = %q, %v", got, err)
 	}
 }
 

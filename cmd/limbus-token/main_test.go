@@ -185,16 +185,17 @@ func TestExitCodes(t *testing.T) {
 		args     []string
 		want     int
 	}{
-		"no command":       {args: nil, want: 1},
-		"unknown command":  {args: []string{"fetch"}, want: 1},
-		"unknown flag":     {args: []string{"latest", "--nope"}, want: 1},
-		"no status":        {args: []string{"update"}, want: 1},
-		"status on latest": {args: []string{"latest", "--status", "x"}, want: 1},
-		"extra argument":   {args: []string{"latest", "more"}, want: 1},
-		"bad timeout":      {args: []string{"latest", "--timeout", "soon"}, want: 1},
-		"not on the CDN":   {versions: []updatetest.Version{stale}, args: []string{"latest"}, want: 1},
-		"no versions":      {prepare: func(f *fixture) { f.EmptyAPI() }, args: []string{"latest"}, want: 1},
-		"API down":         {prepare: func(f *fixture) { f.FailAPI(500) }, args: []string{"latest"}, want: 2},
+		"no command":                 {args: nil, want: 1},
+		"unknown command":            {args: []string{"fetch"}, want: 1},
+		"unknown flag":               {args: []string{"latest", "--nope"}, want: 1},
+		"no status":                  {args: []string{"update"}, want: 1},
+		"status on latest":           {args: []string{"latest", "--status", "x"}, want: 1},
+		"extra argument":             {args: []string{"latest", "more"}, want: 1},
+		"bad timeout":                {args: []string{"latest", "--timeout", "soon"}, want: 1},
+		"verify URL without {token}": {args: []string{"latest", "--verify-url", "VERIFY_FIXED"}, want: 1},
+		"not on the CDN":             {versions: []updatetest.Version{stale}, args: []string{"latest"}, want: 1},
+		"no versions":                {prepare: func(f *fixture) { f.EmptyAPI() }, args: []string{"latest"}, want: 1},
+		"API down":                   {prepare: func(f *fixture) { f.FailAPI(500) }, args: []string{"latest"}, want: 2},
 		"broken status": {
 			prepare: func(f *fixture) { os.WriteFile(f.path, []byte("{"), 0o644) },
 			args:    []string{"update", "--status", "STATUS"}, want: 2,
@@ -214,6 +215,11 @@ func TestExitCodes(t *testing.T) {
 			for i, a := range args {
 				if a == "STATUS" {
 					args[i] = f.path
+				}
+				if a == "VERIFY_FIXED" {
+					// A file the fake CDN has for a real token: without the
+					// placeholder it would answer for any token.
+					args[i] = strings.ReplaceAll(f.VerifyTemplate(), "{token}", v120.Token)
 				}
 			}
 			for _, extra := range [][]string{nil, {"--json"}} {

@@ -102,6 +102,10 @@ func command(ctx context.Context, args []string, stdout io.Writer, cfg update.Co
 	if name == "update" && statusPath == "" {
 		return usageError("update: --status FILE is required")
 	}
+	if !strings.Contains(cfg.VerifyTemplate, "{token}") {
+		// Such a URL would answer the same for every token.
+		return usageError(name + ": --verify-url must have {token} where the token goes")
+	}
 	if *timeout <= 0 {
 		return usageError(name + ": --timeout must be positive")
 	}

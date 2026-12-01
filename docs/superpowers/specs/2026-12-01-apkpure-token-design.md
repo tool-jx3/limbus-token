@@ -156,13 +156,18 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
 
 `token.yml`：
 
-- 觸發：週四 02:50–03:20 UTC 每 10 分鐘一次，共四次（`50 2 * * 4` 與 `0,10,20 3 * * 4`）；手動（`workflow_dispatch`）。排程時間是你指定的（2026-12-01）
-  - 這四次都還查不到新版本時（例如 11-26 的檔案 03:51 才放上 APKPure），當週要手動觸發一次；臨時修正的版本也是手動觸發
+- 觸發：週四 02:50–04:10 UTC 每 10 分鐘一次，共九次（`50 2 * * 4`、`*/10 3 * * 4`、`0,10 4 * * 4`）；手動（`workflow_dispatch`）。排程時間是你指定的（2026-12-01）
+  - 原本指定到 03:20，同一天改成到 04:10：11-26 的檔案 03:51 才放上 APKPure，到 03:20 會全部撲空
+  - 這九次都還查不到新版本時，當週要手動觸發一次；臨時修正的版本也是手動觸發
 - 步驟：checkout、建置、把 `status` 分支取出到 `.work/status`（不存在就建立空的 orphan 分支）、跑 `limbus-token update --status .work/status/status.json --json`、`written` 為 true 就提交並推送
   - token 變了：訊息 `status: <token> (<created_at>)`
   - 只有來源變了：訊息 `status: source <version> (<version_code>)`
 - `concurrency` 設成同一組、不取消進行中的
-- `changed` 為 true 且有設定 secret `TRANSLATE_DISPATCH_TOKEN` 時，推送後等 6 分鐘（raw.githubusercontent.com 的快取約五分鐘，太早觸發會讀到舊的），再對 `tool-jx3/limbus-translate` 發 `repository_dispatch`（類型 `limbus_update`，`update.yml` 已經在聽）；沒設定或只有來源變了就略過
+- `changed` 為 true 且有設定 secret `TRANSLATE_DISPATCH_TOKEN` 時，推送後等 6 分鐘（raw.githubusercontent.com 的快取約五分鐘，太早觸發會讀到舊的），再對 `tool-jx3/limbus-translate` 發 `repository_dispatch`（類型 `limbus_update`，`update.yml` 已經在聽），失敗重試兩次；沒設定或只有來源變了就略過
+- 手動執行有一個選項 `notify`：token 沒變也通知一次（不等 6 分鐘）
+- 通知失敗開的是另一個 issue「通知 limbus-translate 失敗」，只在通知成功的那次執行關閉：之後的執行查不到新東西、不會再通知，不能把它當成已恢復
+- 取出 `status` 分支時，只有 `git ls-remote` 明確回報「沒有這個分支」（exit 2）才建立新的 orphan 分支；其他失敗直接報錯
+- `limbus-token` 的輸出含有來自 APKPure 的文字，印到記錄時用 `::stop-commands::` 包起來，不讓任何一行被當成 workflow 指令
 - 失敗時的通知（我的決定）：GitHub 的排程失敗信只寄給最後改過排程那一行的帳號，不可靠，所以 workflow 失敗時自己開一個 issue（標題固定，例如「token 檢查失敗」），已經有開著的就不再開、也不留言；之後成功時把它關掉
 - 權限：`contents: write`、`issues: write`
 
@@ -194,7 +199,7 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
 
 | 風險 | 處理 |
 |---|---|
-| APKPure 上架比官方晚（目前看到 18 分鐘到一小時） | 排程只到 03:20 UTC；更晚才上架的那一週要手動觸發，或之後把排程拉長 |
+| APKPure 上架比官方晚（目前看到 18 分鐘到一小時） | 排程到 04:10 UTC；更晚才上架的那一週要手動觸發，或之後把排程拉長 |
 | APKPure 改 API、擋 runner 或下架這個 app | workflow 失敗，GitHub 通知；備案是 Google 帳號那條路 |
 | 內層檔名改變 | exit 1 並說明；README 有找新檔名的方法 |
 | 兩層 zip 之後改成有壓縮 | 外層壓縮了就無法用 Range 讀內層：exit 1 並說明，屆時改成整包下載 |
