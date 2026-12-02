@@ -33,11 +33,18 @@ type Version struct {
 	FToken   string    // "": the file names no fmod token
 	Padding  int       // extra bytes in the package, to tell two files of one version apart by size
 
+	// EntryName, if set, is the name of the file that holds the token, in
+	// place of Entry: the game renamed it.
+	EntryName string
+	// ManifestPackage, if set, is the package name in the manifest of the
+	// package, in place of Package.
+	ManifestPackage string
+
 	NoFile bool // the download answers 404
 	// Serves, if set, is the version whose package the download serves in
 	// place of this one: the version is listed before its file is there.
 	Serves   *Version
-	NoEntry  bool // the inner archive lacks Entry
+	NoEntry  bool // no file of the inner archive holds the token
 	NotOnCDN bool // the CDN does not have Token
 }
 
@@ -50,8 +57,9 @@ type World struct {
 	files     map[string][]byte // by download id
 	apiStatus int
 	apiEmpty  bool
+	noLatest  bool
 	delay     time.Duration
-	requests  map[string]int // "api", "dl", "cdn"
+	requests  map[string]int // "api", "latest", "dl", "cdn"
 }
 
 // New starts a World with no version. It is closed when the test ends.
@@ -64,6 +72,12 @@ func New(t testing.TB) *World {
 
 // APIURL is the URL of the version API up to "package_name=".
 func (w *World) APIURL() string { return w.URL + "/api?hl=en-US&package_name=" }
+
+// LatestURL is the URL that leads to the newest package, with "{package}".
+func (w *World) LatestURL() string { return w.URL + "/latest/XAPK/{package}?version=latest" }
+
+// NoLatest makes the latest-file URL answer 404.
+func (w *World) NoLatest() { w.mu.Lock(); w.noLatest = true; w.mu.Unlock() }
 
 // VerifyTemplate is the URL of a file of the CDN with "{token}".
 func (w *World) VerifyTemplate() string {
@@ -94,7 +108,7 @@ func (w *World) EmptyAPI() { w.mu.Lock(); w.apiEmpty = true; w.mu.Unlock() }
 // Delay makes every answer wait.
 func (w *World) Delay(d time.Duration) { w.mu.Lock(); w.delay = d; w.mu.Unlock() }
 
-// Count is how many requests of a kind ("api", "dl", "cdn") were made.
+// Count is how many requests of a kind ("api", "latest", "dl", "cdn") were made.
 func (w *World) Count(kind string) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -130,6 +144,19 @@ func (w *World) serve(rw http.ResponseWriter, r *http.Request) {
 			return // APKPure knows no version of another app
 		}
 		rw.Write(w.apiResponse())
+	case r.URL.Path == "/latest/XAPK/"+Package:
+		w.requests["latest"]++
+		if w.noLatest || len(w.versions) == 0 {
+			http.NotFound(rw, r)
+			return
+		}
+		newest := w.versions[0]
+		for _, v := range w.versions[1:] {
+			if v.Code > newest.Code || v.Code == newest.Code && v.Date.After(newest.Date) {
+				newest = v
+			}
+		}
+		http.Redirect(rw, r, "/b/XAPK/"+id(newest)+"?sig=1", http.StatusFound)
 	case strings.HasPrefix(r.URL.Path, "/b/XAPK/"):
 		w.requests["dl"]++
 		name := strings.TrimPrefix(r.URL.Path, "/b/XAPK/")
@@ -194,23 +221,34 @@ func buildXAPK(v Version) []byte {
 	if v.FToken != "" {
 		entry = append(entry, unityString("https://downloadfmod.limbuscompanycdn.org/"+v.FToken)...)
 	}
-	inner := zipOf(
-		zfile{"assets/bin/Data/850cc8970b3051a4babc7a349d7c70bd", bytes.Repeat([]byte{7}, 2000)},
-		zfile{entryName(v), entry},
+	files := []zfile{
+		{"assets/bin/Data/850cc8970b3051a4babc7a349d7c70bd", bytes.Repeat([]byte{7}, 2000)},
+		// another small file that names the CDN, without a token
+		{"assets/bin/Data/abee6f405bd6ff842b4f47de8d3c2534", unityString("https://downloadcommon.limbuscompanycdn.org/serverinfos_nRtXsw5JLHS4z5PsiNio.json")},
+		{"assets/bin/Data/4465110297395454f93ddd4713ad8d9a.resource", bytes.Repeat([]byte{5}, 300_000)},
+	}
+	if !v.NoEntry {
+		name := Entry
+		if v.EntryName != "" {
+			name = v.EntryName
+		}
+		files = append(files, zfile{name, entry})
+	}
+	files = append(files,
+		zfile{"assets/bin/Data/fda337b88c56132428a362f170f3ad17", bytes.Repeat([]byte{3}, 600)},
 		zfile{"assets/aa/catalog.bin", bytes.Repeat([]byte{9}, 1000)},
 	)
+	pkg := Package
+	if v.ManifestPackage != "" {
+		pkg = v.ManifestPackage
+	}
+	// version_code is a string in the manifest of an XAPK
+	manifest := fmt.Sprintf(`{"xapk_version":2,"package_name":%q,"name":"LimbusCompany","version_code":"%d","version_name":%q,"total_size":1479002381}`, pkg, v.Code, v.Name)
 	return zipOf(
 		zfile{Package + ".apk", bytes.Repeat([]byte{1}, 3000+v.Padding)},
-		zfile{Pack, inner},
-		zfile{"manifest.json", []byte("{}")},
+		zfile{Pack, zipOf(files...)},
+		zfile{"manifest.json", []byte(manifest)},
 	)
-}
-
-func entryName(v Version) string {
-	if v.NoEntry {
-		return "assets/bin/Data/00000000000000000000000000000000"
-	}
-	return Entry
 }
 
 type zfile struct {

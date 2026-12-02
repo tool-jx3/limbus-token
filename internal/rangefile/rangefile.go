@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -73,7 +75,7 @@ func Open(ctx context.Context, client *http.Client, url string, opt Options) (*F
 		opt.MaxBytes = 32 << 20
 	}
 	f := &File{ctx: ctx, client: client, orig: url, final: url, opt: opt, blocks: map[int64][]byte{}}
-	resp, err := f.get(url, 0, 0)
+	resp, err := f.get(url, "bytes=0-0")
 	if err != nil {
 		return nil, err
 	}
@@ -108,14 +110,15 @@ func (f *File) Requests() int { return f.requests }
 // Fetched is how many bytes of the file were fetched.
 func (f *File) Fetched() int64 { return f.fetched }
 
-// get asks url for the bytes first to last and returns the answer if it is
-// the range. The body of any other answer is closed unread.
-func (f *File) get(url string, first, last int64) (*http.Response, error) {
+// get asks url for the ranges of the Range header value ranges and returns
+// the answer if it is a partial one. The body of any other answer is closed
+// unread.
+func (f *File) get(url, ranges string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(f.ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", first, last))
+	req.Header.Set("Range", ranges)
 	f.requests++
 	resp, err := f.client.Do(req)
 	if err != nil {
@@ -139,25 +142,17 @@ func (f *File) fetch(first, last int64) ([]byte, error) {
 	if f.fetched+n > f.opt.MaxBytes {
 		return nil, fmt.Errorf("%w: %d bytes fetched, %d more asked, limit %d", ErrTooMuch, f.fetched, n, f.opt.MaxBytes)
 	}
-	resp, err := f.get(f.final, first, last)
-	if err != nil && f.ctx.Err() == nil {
-		// Where the redirect led may have stopped working: ask the opened
-		// URL again, once.
-		if resp, err = f.get(f.orig, first, last); err == nil {
-			f.final = resp.Request.URL.String()
-		}
-	}
+	resp, err := f.ask(fmt.Sprintf("bytes=%d-%d", first, last))
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	want := fmt.Sprintf("bytes %d-%d/", first, last)
-	got := resp.Header.Get("Content-Range")
-	if !strings.HasPrefix(got, want) {
-		return nil, fmt.Errorf("asked for %s, the server answered with Content-Range %q", strings.TrimSuffix(want, "/"), got)
+	gotFirst, gotLast, err := f.contentRange(resp.Header.Get("Content-Range"))
+	if err != nil {
+		return nil, err
 	}
-	if total := strings.TrimPrefix(got, want); total != strconv.FormatInt(f.size, 10) {
-		return nil, fmt.Errorf("%w: it was %d bytes, now %s", ErrChanged, f.size, total)
+	if gotFirst != first || gotLast != last {
+		return nil, fmt.Errorf("asked for bytes %d-%d, the server answered with bytes %d-%d", first, last, gotFirst, gotLast)
 	}
 	data := make([]byte, n)
 	read, err := io.ReadFull(resp.Body, data)
@@ -166,6 +161,140 @@ func (f *File) fetch(first, last int64) ([]byte, error) {
 		return nil, fmt.Errorf("read bytes %d-%d: %w", first, last, err)
 	}
 	return data, nil
+}
+
+// ask sends a range request to where the redirect led and, if that does not
+// answer with ranges, once more to the URL that was opened: the address a
+// redirect leads to may be signed and stop working.
+func (f *File) ask(ranges string) (*http.Response, error) {
+	resp, err := f.get(f.final, ranges)
+	if err != nil && f.ctx.Err() == nil {
+		if resp, err = f.get(f.orig, ranges); err == nil {
+			f.final = resp.Request.URL.String()
+		}
+	}
+	return resp, err
+}
+
+// contentRange reads "bytes 10-19/1000". A total other than the size of the
+// file is ErrChanged.
+func (f *File) contentRange(value string) (first, last int64, err error) {
+	var total int64
+	if _, err := fmt.Sscanf(value, "bytes %d-%d/%d", &first, &last, &total); err != nil || first < 0 || last < first {
+		return 0, 0, fmt.Errorf("the server answered with Content-Range %q", value)
+	}
+	if total != f.size {
+		return 0, 0, fmt.Errorf("%w: it was %d bytes, now %d", ErrChanged, f.size, total)
+	}
+	return first, last, nil
+}
+
+// Span is a run of Len bytes of a file that starts at Off.
+type Span struct{ Off, Len int64 }
+
+// spansPerRequest is how many spans go into one request.
+const spansPerRequest = 20
+
+// Fetch reads spans, many small pieces spread over the file, with few
+// requests: a request asks for several ranges at once, and the server answers
+// with all of them. It returns the bytes of every span, in the order of
+// spans. What is read is not kept for ReadAt. A span that a server leaves out
+// of its answer is asked for by itself.
+func (f *File) Fetch(spans []Span) ([][]byte, error) {
+	var sum int64
+	for _, sp := range spans {
+		if sp.Off < 0 || sp.Len <= 0 || sp.Off+sp.Len > f.size {
+			return nil, fmt.Errorf("rangefile: no span of %d bytes at %d in a file of %d", sp.Len, sp.Off, f.size)
+		}
+		sum += sp.Len
+	}
+	if f.fetched+sum > f.opt.MaxBytes {
+		return nil, fmt.Errorf("%w: %d bytes fetched, %d more asked, limit %d", ErrTooMuch, f.fetched, sum, f.opt.MaxBytes)
+	}
+	out := make([][]byte, len(spans))
+	for start := 0; start < len(spans); start += spansPerRequest {
+		batch := spans[start:min(start+spansPerRequest, len(spans))]
+		parts := map[int64][]byte{}
+		if len(batch) > 1 {
+			var err error
+			if parts, err = f.fetchSeveral(batch); err != nil {
+				return nil, err
+			}
+		}
+		for i, sp := range batch {
+			data, ok := parts[sp.Off]
+			if !ok || int64(len(data)) != sp.Len {
+				var err error
+				if data, err = f.fetch(sp.Off, sp.Off+sp.Len-1); err != nil {
+					return nil, err
+				}
+			}
+			out[start+i] = data
+		}
+	}
+	return out, nil
+}
+
+// fetchSeveral asks for the spans in one request and returns what the server
+// sent of them, by offset: all of them in a multipart answer, or only one.
+func (f *File) fetchSeveral(spans []Span) (map[int64][]byte, error) {
+	ranges := make([]string, len(spans))
+	for i, sp := range spans {
+		ranges[i] = fmt.Sprintf("%d-%d", sp.Off, sp.Off+sp.Len-1)
+	}
+	resp, err := f.ask("bytes=" + strings.Join(ranges, ","))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	parts := map[int64][]byte{}
+	read := func(r io.Reader, contentRange string) error {
+		first, last, err := f.contentRange(contentRange)
+		if err != nil {
+			return err
+		}
+		data := make([]byte, last-first+1)
+		n, err := io.ReadFull(r, data)
+		f.fetched += int64(n)
+		if err != nil {
+			return fmt.Errorf("read bytes %d-%d: %w", first, last, err)
+		}
+		parts[first] = data
+		return nil
+	}
+	mediaType, params, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType != "multipart/byteranges" {
+		// One range of those asked for; it is read only if it is small.
+		return parts, f.readIfAsked(resp, spans, read)
+	}
+	mr := multipart.NewReader(resp.Body, params["boundary"])
+	for {
+		part, err := mr.NextRawPart()
+		if err == io.EOF {
+			return parts, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read the ranges the server sent: %w", err)
+		}
+		if err := read(part, part.Header.Get("Content-Range")); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// readIfAsked reads the single range of resp if it is one of spans. A server
+// may answer with one large range that covers them all: that is not read.
+func (f *File) readIfAsked(resp *http.Response, spans []Span, read func(io.Reader, string) error) error {
+	first, last, err := f.contentRange(resp.Header.Get("Content-Range"))
+	if err != nil {
+		return err
+	}
+	for _, sp := range spans {
+		if sp.Off == first && sp.Off+sp.Len-1 == last {
+			return read(resp.Body, resp.Header.Get("Content-Range"))
+		}
+	}
+	return nil
 }
 
 // ReadAt implements io.ReaderAt. It fetches the blocks p covers that are not

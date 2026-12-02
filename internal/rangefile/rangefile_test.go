@@ -30,7 +30,9 @@ type server struct {
 	sig      int            // the signature the last redirect gave
 	expire   bool           // only the last signature is good
 	noRange  bool           // ignore Range: answer 200 with everything
-	missing  bool           // answer 404
+	// firstRangeOnly: of several ranges in one request, answer only the first
+	firstRangeOnly bool
+	missing        bool // answer 404
 }
 
 type countingWriter struct {
@@ -62,6 +64,9 @@ func serve(t *testing.T, content []byte) *server {
 			s.ranges = append(s.ranges, r.Header.Get("Range"))
 			sig, expire, noRange, missing, last := r.URL.Query().Get("sig"), s.expire, s.noRange, s.missing, fmt.Sprint(s.sig)
 			content := s.content
+			if first, _, several := strings.Cut(r.Header.Get("Range"), ","); several && s.firstRangeOnly {
+				r.Header.Set("Range", first)
+			}
 			s.mu.Unlock()
 			switch {
 			case missing:
@@ -289,6 +294,127 @@ func TestFileChanged(t *testing.T) {
 	s.mu.Unlock()
 	if _, err := f.ReadAt(make([]byte, 10), 50_000); !errors.Is(err, ErrChanged) {
 		t.Errorf("ReadAt after the file was replaced = %v, want ErrChanged", err)
+	}
+}
+
+func TestFetch(t *testing.T) {
+	content := random(1 << 20)
+	s := serve(t, content)
+	f := open(t, s, "/file", Options{BlockSize: 4096})
+	var spans []Span
+	for i := range 45 { // more than go into one request
+		spans = append(spans, Span{Off: int64(i)*20_000 + 7, Len: int64(100 + i)})
+	}
+	got, err := f.Fetch(spans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(spans) {
+		t.Fatalf("Fetch returned %d pieces for %d spans", len(got), len(spans))
+	}
+	for i, sp := range spans {
+		if !bytes.Equal(got[i], content[sp.Off:sp.Off+sp.Len]) {
+			t.Fatalf("span %d (%d bytes at %d): other bytes than the file has", i, sp.Len, sp.Off)
+		}
+	}
+	// One request for Open and one for every 20 spans.
+	if n := s.count("/file"); n != 1+3 {
+		t.Errorf("%d requests for 45 spans, want 4", n)
+	}
+	s.mu.Lock()
+	multi := s.ranges[1]
+	s.mu.Unlock()
+	if strings.Count(multi, ",") != 19 || !strings.HasPrefix(multi, "bytes=7-106,20007-20107,") {
+		t.Errorf("the first request asked for %q, want 20 ranges", multi)
+	}
+	if f.Requests() != s.count("/file") {
+		t.Errorf("Requests = %d, the server counted %d", f.Requests(), s.count("/file"))
+	}
+	var want int64 = 1
+	for _, sp := range spans {
+		want += sp.Len
+	}
+	if f.Fetched() != want {
+		t.Errorf("Fetched = %d, want %d", f.Fetched(), want)
+	}
+}
+
+func TestFetchEdgeCases(t *testing.T) {
+	content := random(100_000)
+	s := serve(t, content)
+	f := open(t, s, "/file", Options{})
+	if got, err := f.Fetch(nil); err != nil || len(got) != 0 {
+		t.Errorf("Fetch of nothing = %v, %v", got, err)
+	}
+	// One span is an ordinary range request.
+	got, err := f.Fetch([]Span{{Off: 500, Len: 20}})
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], content[500:520]) {
+		t.Errorf("Fetch of one span = %v, %v", got, err)
+	}
+	// Spans out of order, and one that ends with the file.
+	got, err = f.Fetch([]Span{{Off: 99_990, Len: 10}, {Off: 10, Len: 5}})
+	if err != nil || !bytes.Equal(got[0], content[99_990:]) || !bytes.Equal(got[1], content[10:15]) {
+		t.Errorf("Fetch of spans out of order = %v, %v", got, err)
+	}
+	for _, bad := range [][]Span{{{Off: -1, Len: 5}}, {{Off: 10, Len: 0}}, {{Off: 99_999, Len: 2}}} {
+		if _, err := f.Fetch(bad); err == nil {
+			t.Errorf("Fetch(%v): no error", bad)
+		}
+	}
+}
+
+func TestFetchMaxBytes(t *testing.T) {
+	s := serve(t, random(1<<20))
+	f := open(t, s, "/file", Options{MaxBytes: 5000})
+	before := s.count("/file")
+	if _, err := f.Fetch([]Span{{Off: 0, Len: 3000}, {Off: 50_000, Len: 3000}}); !errors.Is(err, ErrTooMuch) {
+		t.Errorf("Fetch over the limit = %v, want ErrTooMuch", err)
+	}
+	if s.count("/file") != before {
+		t.Error("a request was made for spans over the limit")
+	}
+}
+
+func TestFetchNoRange(t *testing.T) {
+	s := serve(t, random(8<<20))
+	f := open(t, s, "/file", Options{})
+	s.mu.Lock()
+	s.noRange = true
+	s.mu.Unlock()
+	if _, err := f.Fetch([]Span{{Off: 0, Len: 10}, {Off: 100, Len: 10}}); !errors.Is(err, ErrNoRange) {
+		t.Errorf("Fetch = %v, want ErrNoRange", err)
+	}
+}
+
+func TestFetchFileChanged(t *testing.T) {
+	s := serve(t, random(100_000))
+	f := open(t, s, "/file", Options{})
+	s.mu.Lock()
+	s.content = random(90_000)
+	s.mu.Unlock()
+	if _, err := f.Fetch([]Span{{Off: 0, Len: 10}, {Off: 100, Len: 10}}); !errors.Is(err, ErrChanged) {
+		t.Errorf("Fetch after the file was replaced = %v, want ErrChanged", err)
+	}
+}
+
+// TestFetchServerWithoutMultipart: a server that answers a request for
+// several ranges with only the first one. Every span still arrives.
+func TestFetchServerWithoutMultipart(t *testing.T) {
+	content := random(100_000)
+	s := serve(t, content)
+	f := open(t, s, "/file", Options{})
+	s.mu.Lock()
+	s.firstRangeOnly = true
+	s.mu.Unlock()
+	spans := []Span{{Off: 0, Len: 10}, {Off: 1000, Len: 20}, {Off: 50_000, Len: 30}}
+	got, err := f.Fetch(spans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, sp := range spans {
+		if !bytes.Equal(got[i], content[sp.Off:sp.Off+sp.Len]) {
+			t.Errorf("span %d: other bytes than the file has", i)
+		}
 	}
 }
 

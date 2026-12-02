@@ -117,7 +117,7 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
 
 第 1 步失敗（API 連不上或回應解析不出任何版本）一律是錯誤：連不上 exit 2，解析不出 exit 1。
 
-查不到時不自動掃描其他檔（我的決定）：檔名在兩個版本間沒變；真的變了就讓 workflow 失敗，由人更新預設檔名。找新檔名的方法寫在 README（下載整包後搜尋 `limbuscompanycdn.org`）。
+查不到時原本不自動掃描其他檔（我的決定），2026-12-02 改成有備援，見 5.10。
 
 ### 5.4 `status.json`
 
@@ -195,13 +195,25 @@ exit code 與 `lct` 一致：0 成功（`update` 沒有變化、或新版本還�
 - 試驗用的 `spike/` 與兩個 `spike-*.yml` 已移除，兩份報告搬到 `docs/research/`
 - 專案與 Release 名稱不使用「Claude Code」「Anthropic」
 
+### 5.10 兩個備援（2026-12-02 加上）
+
+起因：另一個社群專案 `TIMER-err/Limbus-Company-Mobile-Localization` 獨立做出同樣的做法（GitHub Actions 上以 Range 讀 APKPure 的 XAPK），但它不靠版本 API、也不靠固定檔名。這兩處正是原設計只有單一途徑的地方。
+
+- **版本 API 失敗時**（第 1 步的任何錯誤）：改開 `https://d.apkpure.net/b/XAPK/{package}?version=latest`，它轉址到最新的檔。版本名稱與代碼讀外層 zip 的 `manifest.json`（`version_code` 在那裡是字串），套件名稱不符就當成錯誤。版本日期用檔案的 `Last-Modified`，沒有就用當下的時間。這條路無法核對檔案大小（沒有 API 列的大小可以比）。兩條路都失敗時，錯誤的分類照 API 的錯誤（連不上 exit 2、解析不出 exit 1），訊息帶兩邊的原因
+- **預設的檔沒有 token 時**（檔不存在，或檔裡沒有 token）：先試 `status.json` 記的 `source.entry`（上一次找到的檔名），再不行就搜尋：列出資源包裡 `assets/bin/Data/` 底下、沒有壓縮、1 到 2,048 位元組的檔，相距 64 KiB 以內的合成一段，每個請求要 20 段（multipart/byteranges，實測 APKPure 的下載端支援），逐一找 token，取日期最新的。實測 892 個檔合成 440 段、約 4.7 MB、約 30 秒
+- 找到的檔名不是預設的就記進 `source.entry`；走備援網址就記 `source.via: "latest-url"`
+- **備援成功不算失敗，但要讓人知道**：結果多一個 `warning` 欄位說明哪條平常的路失敗了、改走了哪條；workflow 記成警告。不開 issue（token 是好的），但警告會持續到問題修好
+- 「還沒準備好」與其他錯誤的分類不變：都找不到 token 仍然是立刻失敗（exit 1）
+
+沒有做的：第一個備援的網址沒有實際連過（開發環境當時連不到 `d.apkpure.net`）；`TIMER-err` 的 README 說 `.com` 的入口對雲端主機可能回驗證頁，所以用 `.net`，這一點沒有驗證。
+
 ## 6. 風險
 
 | 風險 | 處理 |
 |---|---|
 | APKPure 上架比官方晚（目前看到 18 分鐘到一小時） | 排程到 04:10 UTC；更晚才上架的那一週要手動觸發，或之後把排程拉長 |
-| APKPure 改 API、擋 runner 或下架這個 app | workflow 失敗，GitHub 通知；備案是 Google 帳號那條路 |
-| 內層檔名改變 | exit 1 並說明；README 有找新檔名的方法 |
+| APKPure 改 API、擋 runner 或下架這個 app | 版本 API 失敗時有備援網址（5.10）；兩者都失敗才是 workflow 失敗。備案是 Google 帳號那條路 |
+| 內層檔名改變 | 自動搜尋小檔並記下新檔名（5.10），同時發出警告；連搜尋都找不到才 exit 1 |
 | 兩層 zip 之後改成有壓縮 | 外層壓縮了就無法用 Range 讀內層：exit 1 並說明，屆時改成整包下載 |
 | GitHub 對 60 天沒有活動的 repo 停用排程 | 每週有新 token 的提交；長期停更時要手動重新啟用 |
 | GitHub 的排程常常晚幾分鐘到幾十分鐘才開始 | 不處理；實際執行時間會比表定的晚 |

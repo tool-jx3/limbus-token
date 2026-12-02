@@ -28,6 +28,12 @@ type Source struct {
 	VersionCode  int    `json:"version_code"`
 	FileSize     int64  `json:"file_size"`
 	FileModified string `json:"file_modified,omitempty"` // RFC 3339, UTC
+	// Via is "latest-url" when the file was not found through the version
+	// API of APKPure but through the URL that leads to the newest file.
+	Via string `json:"via,omitempty"`
+	// Entry is the file of the package the token was read from, when it is
+	// not the one the token is expected in.
+	Entry string `json:"entry,omitempty"`
 }
 
 // File is the content of status.json.

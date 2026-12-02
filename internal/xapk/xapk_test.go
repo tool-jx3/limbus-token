@@ -144,6 +144,121 @@ func TestZip64(t *testing.T) {
 	}
 }
 
+func TestReadOuter(t *testing.T) {
+	data := xapk(t, zip.Store, zip.Store)
+	got, err := ReadOuter(bytes.NewReader(data), int64(len(data)), "manifest.json")
+	if err != nil || string(got) != "{}" {
+		t.Errorf("ReadOuter = %q, %v", got, err)
+	}
+	if _, err := ReadOuter(bytes.NewReader(data), int64(len(data)), "none.json"); !errors.Is(err, ErrNoEntry) {
+		t.Errorf("ReadOuter of a missing file = %v, want ErrNoEntry", err)
+	}
+	big := makeZip(t, file{"manifest.json", zip.Store, random(2 << 20)})
+	if got, err := ReadOuter(bytes.NewReader(big), int64(len(big)), "manifest.json"); err == nil {
+		t.Errorf("ReadOuter of a 2 MiB file = %d bytes, want an error", len(got))
+	}
+}
+
+// scanPackage is a package whose inner archive holds small and large files,
+// in and outside assets/bin/Data, stored and compressed.
+func scanPackage(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	add := func(name string, method uint16, extra, data []byte) {
+		fw, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: method, Extra: extra})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw.Write(data)
+	}
+	add("AndroidManifest.xml", zip.Deflate, nil, random(300))
+	add("assets/bin/Data/0aaa", zip.Store, nil, []byte("first small file"))
+	add("assets/bin/Data/big.resource", zip.Store, nil, random(5000))
+	add("assets/bin/Data/1bbb", zip.Store, []byte{0xfe, 0xca, 3, 0, 0, 0, 0}, want) // with padding, as zipalign adds
+	add("assets/bin/Data/2ccc", zip.Deflate, nil, bytes.Repeat([]byte("compressed "), 20))
+	add("assets/bin/Data/3ddd", zip.Store, nil, random(2048))
+	add("assets/bin/Data/4eee", zip.Store, nil, random(2049))
+	add("assets/bin/Data/5empty", zip.Store, nil, nil)
+	add("assets/aa/settings.json", zip.Store, nil, []byte("{}"))
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return makeZip(t,
+		file{"base.apk", zip.Store, random(700)},
+		file{pack, zip.Store, buf.Bytes()},
+	)
+}
+
+func TestSmallEntries(t *testing.T) {
+	data := scanPackage(t)
+	entries, err := SmallEntries(bytes.NewReader(data), int64(len(data)), pack, "assets/bin/Data/", 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name)
+	}
+	// Stored files under the prefix, of 1 to 2048 bytes, in the order they lie in the package.
+	if got, want := strings.Join(names, " "), "assets/bin/Data/0aaa assets/bin/Data/1bbb assets/bin/Data/3ddd"; got != want {
+		t.Fatalf("SmallEntries = %s\nwant %s", got, want)
+	}
+	contents := map[string][]byte{"assets/bin/Data/0aaa": []byte("first small file"), "assets/bin/Data/1bbb": want, "assets/bin/Data/3ddd": random(2048)}
+	last := int64(-1)
+	for _, e := range entries {
+		if e.Off <= last {
+			t.Errorf("%s at %d is not after the entry before it", e.Name, e.Off)
+		}
+		last = e.Off
+		if e.Off+e.Len > int64(len(data)) {
+			t.Fatalf("%s: the span %d+%d runs over the end of the package", e.Name, e.Off, e.Len)
+		}
+		got, ok := e.Data(data[e.Off : e.Off+e.Len])
+		if !ok || !bytes.Equal(got, contents[e.Name]) {
+			t.Errorf("%s: Data = %d bytes, %v; want the %d bytes of the file", e.Name, len(got), ok, len(contents[e.Name]))
+		}
+		// Too few bytes, or bytes that are no local header, give nothing.
+		if _, ok := e.Data(data[e.Off : e.Off+40]); ok {
+			t.Errorf("%s: Data of 40 bytes succeeded", e.Name)
+		}
+		if _, ok := e.Data(data[e.Off+1 : e.Off+e.Len]); ok {
+			t.Errorf("%s: Data of shifted bytes succeeded", e.Name)
+		}
+	}
+}
+
+func TestSmallEntriesErrors(t *testing.T) {
+	data := scanPackage(t)
+	if _, err := SmallEntries(bytes.NewReader(data), int64(len(data)), "Other.apk", "assets/", 2048); !errors.Is(err, ErrNoPack) {
+		t.Errorf("no such pack: %v, want ErrNoPack", err)
+	}
+	compressed := xapk(t, zip.Deflate, zip.Store)
+	if _, err := SmallEntries(bytes.NewReader(compressed), int64(len(compressed)), pack, "assets/", 2048); !errors.Is(err, ErrCompressed) {
+		t.Errorf("a compressed pack: %v, want ErrCompressed", err)
+	}
+	notZip := makeZip(t, file{pack, zip.Store, random(5000)})
+	if _, err := SmallEntries(bytes.NewReader(notZip), int64(len(notZip)), pack, "assets/", 2048); err == nil {
+		t.Error("a pack that is no zip: no error")
+	}
+}
+
+func TestSmallEntriesReadsLittle(t *testing.T) {
+	inner := makeZip(t,
+		file{"assets/bin/Data/big.resource", zip.Store, random(4 << 20)},
+		file{entry, zip.Store, want},
+	)
+	outer := makeZip(t, file{"config.arm64_v8a.apk", zip.Store, random(4<<20 + 1)}, file{pack, zip.Store, inner})
+	c := &countingReaderAt{r: bytes.NewReader(outer)}
+	entries, err := SmallEntries(c, int64(len(outer)), pack, "assets/bin/Data/", 2048)
+	if err != nil || len(entries) != 1 || entries[0].Name != entry {
+		t.Fatalf("SmallEntries = %+v, %v", entries, err)
+	}
+	if n := c.n.Load(); n > 300<<10 {
+		t.Errorf("%d bytes were read: only the two directories are needed", n)
+	}
+}
+
 func TestNotAZip(t *testing.T) {
 	if _, err := read(random(5000), pack, entry); err == nil {
 		t.Error("ReadInner of random bytes: no error")
