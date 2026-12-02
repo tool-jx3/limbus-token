@@ -50,6 +50,7 @@ func setup(t *testing.T, versions ...updatetest.Version) *fixture {
 			Pack:           updatetest.Pack,
 			Entry:          updatetest.Entry,
 			VerifyTemplate: w.VerifyTemplate(),
+			LatestURL:      w.LatestURL(),
 			Now:            func() time.Time { return now },
 			PendingWindow:  6 * time.Hour,
 		},
@@ -185,17 +186,18 @@ func TestExitCodes(t *testing.T) {
 		args     []string
 		want     int
 	}{
-		"no command":                 {args: nil, want: 1},
-		"unknown command":            {args: []string{"fetch"}, want: 1},
-		"unknown flag":               {args: []string{"latest", "--nope"}, want: 1},
-		"no status":                  {args: []string{"update"}, want: 1},
-		"status on latest":           {args: []string{"latest", "--status", "x"}, want: 1},
-		"extra argument":             {args: []string{"latest", "more"}, want: 1},
-		"bad timeout":                {args: []string{"latest", "--timeout", "soon"}, want: 1},
-		"verify URL without {token}": {args: []string{"latest", "--verify-url", "VERIFY_FIXED"}, want: 1},
-		"not on the CDN":             {versions: []updatetest.Version{stale}, args: []string{"latest"}, want: 1},
-		"no versions":                {prepare: func(f *fixture) { f.EmptyAPI() }, args: []string{"latest"}, want: 1},
-		"API down":                   {prepare: func(f *fixture) { f.FailAPI(500) }, args: []string{"latest"}, want: 2},
+		"no command":                   {args: nil, want: 1},
+		"unknown command":              {args: []string{"fetch"}, want: 1},
+		"unknown flag":                 {args: []string{"latest", "--nope"}, want: 1},
+		"no status":                    {args: []string{"update"}, want: 1},
+		"status on latest":             {args: []string{"latest", "--status", "x"}, want: 1},
+		"extra argument":               {args: []string{"latest", "more"}, want: 1},
+		"bad timeout":                  {args: []string{"latest", "--timeout", "soon"}, want: 1},
+		"verify URL without {token}":   {args: []string{"latest", "--verify-url", "VERIFY_FIXED"}, want: 1},
+		"not on the CDN":               {versions: []updatetest.Version{stale}, args: []string{"latest"}, want: 1},
+		"no versions":                  {prepare: func(f *fixture) { f.EmptyAPI() }, args: []string{"latest", "--latest-url", ""}, want: 1},
+		"API down":                     {prepare: func(f *fixture) { f.FailAPI(500) }, args: []string{"latest", "--latest-url", ""}, want: 2},
+		"API and latest-file URL down": {prepare: func(f *fixture) { f.FailAPI(500); f.NoLatest() }, args: []string{"latest"}, want: 2},
 		"broken status": {
 			prepare: func(f *fixture) { os.WriteFile(f.path, []byte("{"), 0o644) },
 			args:    []string{"update", "--status", "STATUS"}, want: 2,
@@ -250,6 +252,7 @@ func TestFlagsOverride(t *testing.T) {
 	f.cfg.Pack = "Other.apk"
 	f.cfg.Entry = "assets/none"
 	f.cfg.VerifyTemplate = f.URL + "/nowhere/{token}"
+	f.cfg.LatestURL = "" // the version API is the only way to the newest file
 	if code, _, _ := f.cli("latest"); code == 0 {
 		t.Fatal("latest succeeded with a wrong configuration")
 	}
@@ -268,13 +271,21 @@ func TestFlagsOverride(t *testing.T) {
 		if i == 0 {
 			args[i+2] = f.URL + "/nowhere?package_name="
 		}
-		if code, _, _ := f.cli(args...); code == 0 {
+		code, _, errOut := f.cli(args...)
+		if flags[i] == "--entry" {
+			// The token is then found by a search, and the command says so.
+			if code != 0 || !strings.Contains(errOut, "warning") || !strings.Contains(errOut, "wrong") {
+				t.Errorf("latest with --entry wrong: exit %d, stderr %q", code, errOut)
+			}
+			continue
+		}
+		if code == 0 {
 			t.Errorf("latest succeeded with %s wrong", flags[i])
 		}
 	}
 	f.cfg = good
 	code, _, errOut = f.cli("update", "--status", f.path, "--entry", "assets/none")
-	if code != 1 || !strings.Contains(errOut, "assets/none") {
+	if code != 0 || !strings.HasPrefix(errOut, "limbus-token: warning: ") || !strings.Contains(errOut, "assets/none") {
 		t.Errorf("an entry the package lacks: exit %d, stderr %q", code, errOut)
 	}
 }
@@ -299,5 +310,75 @@ func TestHelp(t *testing.T) {
 		if code != 0 || errOut != "" || !strings.Contains(out, "limbus-token latest") || !strings.Contains(out, "limbus-token update --status FILE") {
 			t.Errorf("%v: exit %d, stdout %q, stderr %q", args, code, out, errOut)
 		}
+	}
+}
+
+const renamed = "assets/bin/Data/0123456789abcdef0123456789abcdef"
+
+// TestWarnings: a fallback succeeds. The command exits with 0 and says what
+// failed: on stderr as text, in "warning" as JSON.
+func TestWarnings(t *testing.T) {
+	v := v120
+	v.EntryName = renamed
+	f := setup(t, v)
+	f.FailAPI(500)
+
+	code, out, errOut := f.cli("latest")
+	if code != 0 || !strings.HasPrefix(out, v120.Token+" ") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	if !strings.HasPrefix(errOut, "limbus-token: warning: ") || strings.Count(errOut, "\n") != 1 ||
+		!strings.Contains(errOut, "version API") || !strings.Contains(errOut, renamed) {
+		t.Errorf("stderr = %q, want one warning line that tells of the API and of the file", errOut)
+	}
+
+	code, out, errOut = f.cli("latest", "--json")
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil || code != 0 || errOut != "" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	if w, _ := got["warning"].(string); !strings.Contains(w, "version API") || !strings.Contains(w, renamed) {
+		t.Errorf("warning = %q", got["warning"])
+	}
+	if got["entry"] != renamed || got["via"] != "latest-url" {
+		t.Errorf("entry = %v, via = %v", got["entry"], got["via"])
+	}
+
+	code, out, errOut = f.cli("update", "--status", f.path, "--json")
+	var res update.Result
+	if err := json.Unmarshal([]byte(out), &res); err != nil || code != 0 || errOut != "" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	if !res.Changed || !strings.Contains(res.Warning, "version API") {
+		t.Errorf("update printed %s", out)
+	}
+
+	code, out, errOut = f.cli("update", "--status", f.path)
+	if code != 0 || !strings.HasPrefix(out, "unchanged: ") || !strings.HasPrefix(errOut, "limbus-token: warning: ") {
+		t.Errorf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+func TestNoWarningWithoutFallback(t *testing.T) {
+	f := setup(t, v120)
+	_, out, errOut := f.cli("latest", "--json")
+	if errOut != "" || strings.Contains(out, "warning") || strings.Contains(out, "entry") || strings.Contains(out, "via") {
+		t.Errorf("stdout %q, stderr %q", out, errOut)
+	}
+}
+
+func TestLatestURLFlag(t *testing.T) {
+	f := setup(t, v120)
+	f.FailAPI(500)
+	good := f.cfg.LatestURL
+	f.cfg.LatestURL = f.URL + "/nowhere/{package}"
+	if code, _, _ := f.cli("latest"); code != 2 {
+		t.Errorf("exit %d with a latest-file URL that leads nowhere, want 2", code)
+	}
+	if code, out, _ := f.cli("latest", "--latest-url", good); code != 0 || !strings.HasPrefix(out, v120.Token) {
+		t.Errorf("exit %d, stdout %q with --latest-url", code, out)
+	}
+	if code, _, errOut := f.cli("latest", "--latest-url", f.URL+"/latest/XAPK/fixed"); code != 1 || !strings.Contains(errOut, "{package}") {
+		t.Errorf("a latest-file URL without {package}: exit %d, stderr %q", code, errOut)
 	}
 }

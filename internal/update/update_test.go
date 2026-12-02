@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,7 @@ func setup(t *testing.T, versions ...updatetest.Version) *fixture {
 			Pack:           updatetest.Pack,
 			Entry:          updatetest.Entry,
 			VerifyTemplate: w.VerifyTemplate(),
+			LatestURL:      w.LatestURL(),
 			Now:            func() time.Time { return now },
 			PendingWindow:  6 * time.Hour,
 		},
@@ -105,6 +107,7 @@ func TestDefaults(t *testing.T) {
 		"Pack":           {d.Pack, "UnityDataAssetPack.apk"},
 		"Entry":          {d.Entry, "assets/bin/Data/b7795fcd99db8fe4c8b47c611c67639a"},
 		"VerifyTemplate": {d.VerifyTemplate, "https://downloadcommon.limbuscompanycdn.org/{token}/Assets/Resources_moved/Localize/localize_kr.zip"},
+		"LatestURL":      {d.LatestURL, "https://d.apkpure.net/b/XAPK/{package}?version=latest"},
 	} {
 		if pair[0] != pair[1] {
 			t.Errorf("%s = %q, want %q", name, pair[0], pair[1])
@@ -394,6 +397,7 @@ func TestNoToken(t *testing.T) {
 
 func TestAPIFails(t *testing.T) {
 	f := setup(t, v120)
+	f.cfg.LatestURL = "" // no other way to the newest file
 	f.FailAPI(500)
 	if res, err := f.update(t); err == nil || errors.Is(err, ErrFinding) || res.Pending != "" {
 		t.Errorf("a 500: Update = %+v, %v, want an error that is no finding", res, err)
@@ -455,5 +459,186 @@ func TestCancelled(t *testing.T) {
 	res, err := Update(ctx, f.cfg, f.path)
 	if err == nil || errors.Is(err, ErrFinding) || res.Pending != "" {
 		t.Errorf("Update with a cancelled context = %+v, %v, want an error that is no finding", res, err)
+	}
+}
+
+const renamed = "assets/bin/Data/0123456789abcdef0123456789abcdef"
+
+// TestLatestURL: the version API fails; the newest file is found through the
+// URL that leads to it, and its version is read from its own manifest.
+func TestLatestURL(t *testing.T) {
+	for name, breakAPI := range map[string]func(f *fixture){
+		"the API answers 500":     func(f *fixture) { f.FailAPI(500) },
+		"the API answers nothing": func(f *fixture) { f.EmptyAPI() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t, v119, v120)
+			breakAPI(f)
+			res := f.mustUpdate(t)
+			if !res.Changed || !res.Written || res.Token != v120.Token || res.Version != "1.120.0" || res.VersionCode != 501 {
+				t.Errorf("Update = %+v", res)
+			}
+			if !strings.Contains(res.Warning, "version API") {
+				t.Errorf("Warning = %q, want it to say that the version API failed", res.Warning)
+			}
+			// No date from the API: the time the file was last modified stands in.
+			if res.CreatedAt != "2026-11-26 03:51:23" {
+				t.Errorf("CreatedAt = %q, want the Last-Modified of the file", res.CreatedAt)
+			}
+			want := statusOf(v120)
+			want.LatestToken.CreatedAt = "2026-11-26 03:51:23"
+			want.Source.Via = "latest-url"
+			if got := f.status(t); got != want {
+				t.Errorf("the file holds %+v\nwant           %+v", got, want)
+			}
+			if f.Count("latest") != 1 {
+				t.Errorf("%d requests to the latest-file URL, want 1", f.Count("latest"))
+			}
+
+			// Nothing new: the package is not read again, and the warning stays.
+			cdn := f.Count("cdn")
+			res = f.mustUpdate(t)
+			if res.Changed || res.Written || res.Token != v120.Token || !strings.Contains(res.Warning, "version API") {
+				t.Errorf("the second Update = %+v", res)
+			}
+			if f.Count("cdn") != cdn {
+				t.Error("the second Update verified a token again")
+			}
+		})
+	}
+}
+
+func TestLatestURLWithoutLastModified(t *testing.T) {
+	v := v120
+	v.Modified = time.Time{}
+	f := setup(t, v)
+	f.FailAPI(500)
+	res := f.mustUpdate(t)
+	if want := now.Format("2006-01-02 15:04:05"); res.CreatedAt != want {
+		t.Errorf("CreatedAt = %q, want the time of the update %q", res.CreatedAt, want)
+	}
+}
+
+func TestLatestURLFailsToo(t *testing.T) {
+	f := setup(t, v120)
+	f.FailAPI(500)
+	f.NoLatest()
+	res, err := f.update(t)
+	if err == nil || errors.Is(err, ErrFinding) {
+		t.Fatalf("Update = %+v, %v, want an error that is no finding", res, err)
+	}
+	if !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "404") {
+		t.Errorf("the error %q does not tell of both failures", err)
+	}
+	// An API that answers, but with nothing, stays a finding.
+	f.FailAPI(0)
+	f.EmptyAPI()
+	if _, err := f.update(t); !errors.Is(err, ErrFinding) {
+		t.Errorf("Update = %v, want ErrFinding", err)
+	}
+}
+
+func TestLatestURLOtherPackage(t *testing.T) {
+	v := v120
+	v.ManifestPackage = "com.example.other"
+	f := setup(t, v)
+	f.FailAPI(500)
+	res, err := f.update(t)
+	if err == nil || !strings.Contains(err.Error(), "com.example.other") {
+		t.Errorf("Update = %+v, %v, want an error that names the package", res, err)
+	}
+	if _, err := os.Stat(f.path); !os.IsNotExist(err) {
+		t.Error("a status file was written")
+	}
+}
+
+func TestLatestURLNotUsedWhenTheAPIWorks(t *testing.T) {
+	f := setup(t, v120)
+	if res := f.mustUpdate(t); res.Warning != "" {
+		t.Errorf("Warning = %q", res.Warning)
+	}
+	if f.Count("latest") != 0 {
+		t.Errorf("%d requests to the latest-file URL while the API works", f.Count("latest"))
+	}
+	if got := f.status(t).Source.Via; got != "" {
+		t.Errorf("via = %q", got)
+	}
+}
+
+// TestRenamedEntry: the file that holds the token has another name. It is
+// found by reading the small files of the package, and its name is kept.
+func TestRenamedEntry(t *testing.T) {
+	v := v120
+	v.EntryName = renamed
+	f := setup(t, v119)
+	f.mustUpdate(t)
+	f.Set(v119, v)
+	dl := f.Count("dl")
+	res := f.mustUpdate(t)
+	if !res.Changed || res.Token != v120.Token || res.FToken != v120.FToken {
+		t.Errorf("Update = %+v", res)
+	}
+	if !strings.Contains(res.Warning, updatetest.Entry) || !strings.Contains(res.Warning, renamed) {
+		t.Errorf("Warning = %q, want the name that failed and the name that was found", res.Warning)
+	}
+	if got := f.status(t).Source.Entry; got != renamed {
+		t.Errorf("entry = %q, want %q", got, renamed)
+	}
+	searched := f.Count("dl") - dl
+	if searched > 12 {
+		t.Errorf("the search made %d requests to the package", searched)
+	}
+
+	// The next version has the same name: it is read at once, without a search.
+	next := v
+	next.Name, next.Code = "1.121.0", 505
+	next.Date = v.Date.Add(7 * 24 * time.Hour)
+	next.Token = "l20261203_AAAAAAAAAAAAAAAAAAAA"
+	f.Set(v119, v, next)
+	dl = f.Count("dl")
+	res = f.mustUpdate(t)
+	if !res.Changed || res.Token != next.Token || f.status(t).Source.Entry != renamed {
+		t.Errorf("Update of the next version = %+v, entry %q", res, f.status(t).Source.Entry)
+	}
+	if !strings.Contains(res.Warning, renamed) {
+		t.Errorf("Warning = %q, want it to keep saying that the default name is outdated", res.Warning)
+	}
+	if n := f.Count("dl") - dl; n >= searched {
+		t.Errorf("the update with a remembered name made %d requests, the search made %d", n, searched)
+	}
+}
+
+func TestRenamedEntryLatest(t *testing.T) {
+	v := v120
+	v.EntryName = renamed
+	f := setup(t, v)
+	got, err := Latest(context.Background(), f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tokens.Token != v120.Token || got.Entry != renamed || !strings.Contains(got.Warning, renamed) {
+		t.Errorf("Latest = %+v", got)
+	}
+}
+
+// TestDefaultEntryIsNotRecorded: the name of the file is kept in the status
+// only when it is not the default one.
+func TestDefaultEntryIsNotRecorded(t *testing.T) {
+	f := setup(t, v120)
+	f.mustUpdate(t)
+	if got := f.status(t).Source.Entry; got != "" {
+		t.Errorf("entry = %q", got)
+	}
+}
+
+// TestBothFallbacks: the version API fails and the file is renamed.
+func TestBothFallbacks(t *testing.T) {
+	v := v120
+	v.EntryName = renamed
+	f := setup(t, v)
+	f.FailAPI(500)
+	res := f.mustUpdate(t)
+	if res.Token != v120.Token || !strings.Contains(res.Warning, "version API") || !strings.Contains(res.Warning, renamed) {
+		t.Errorf("Update = %+v", res)
 	}
 }

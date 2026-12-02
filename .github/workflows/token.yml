@@ -103,6 +103,12 @@ jobs:
             pending=true
             echo "::warning title=The newest version is not ready yet::${reason//::/: :}"
           fi
+          # A usual way failed and another one worked: the token is good, but
+          # something needs a look (see "warning" in the README).
+          fallback=$(jq -r '.warning // "" | gsub("[\r\n]+"; " ")' <<<"$result")
+          if [ -n "$fallback" ]; then
+            echo "::warning title=limbus-token took another way::${fallback//::/: :}"
+          fi
           {
             echo "changed=$changed"
             echo "written=$written"

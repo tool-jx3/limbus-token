@@ -8,6 +8,11 @@
 // is not ready yet, is a success), 1 a wrong command line or a finding (no
 // token, a token the CDN does not have), 2 a failure of the network or of a
 // file.
+//
+// When a usual way fails and another one works (the version API fails, the
+// file with the token has another name), the command succeeds and says so:
+// as a line "limbus-token: warning: ..." on stderr, or as "warning" in the
+// JSON.
 package main
 
 import (
@@ -38,6 +43,8 @@ Flags of both commands:
   --pack NAME        the APK inside the XAPK that holds the game data
   --entry NAME       the file in it that holds the download URLs
   --verify-url URL   a file of every update on the official CDN, with {token}
+  --latest-url URL   where APKPure leads to the newest package, with {package};
+                     used when the version API fails ("": never)
 
 Exit codes: 0 success, 1 wrong usage or nothing valid found, 2 network or file failure.
 `
@@ -58,7 +65,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, cfg updat
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
-	err := command(ctx, args, stdout, cfg)
+	err := command(ctx, args, stdout, stderr, cfg)
 	if err == nil {
 		return 0
 	}
@@ -72,7 +79,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, cfg updat
 	return 2
 }
 
-func command(ctx context.Context, args []string, stdout io.Writer, cfg update.Config) error {
+func command(ctx context.Context, args []string, stdout, stderr io.Writer, cfg update.Config) error {
 	if len(args) == 0 {
 		return usageError("no command: want latest or update (see --help)")
 	}
@@ -89,6 +96,7 @@ func command(ctx context.Context, args []string, stdout io.Writer, cfg update.Co
 	flags.StringVar(&cfg.Pack, "pack", cfg.Pack, "")
 	flags.StringVar(&cfg.Entry, "entry", cfg.Entry, "")
 	flags.StringVar(&cfg.VerifyTemplate, "verify-url", cfg.VerifyTemplate, "")
+	flags.StringVar(&cfg.LatestURL, "latest-url", cfg.LatestURL, "")
 	var statusPath string
 	if name == "update" {
 		flags.StringVar(&statusPath, "status", "", "")
@@ -105,6 +113,9 @@ func command(ctx context.Context, args []string, stdout io.Writer, cfg update.Co
 	if !strings.Contains(cfg.VerifyTemplate, "{token}") {
 		// Such a URL would answer the same for every token.
 		return usageError(name + ": --verify-url must have {token} where the token goes")
+	}
+	if cfg.LatestURL != "" && !strings.Contains(cfg.LatestURL, "{package}") {
+		return usageError(name + ": --latest-url must have {package} where the package name goes")
 	}
 	if *timeout <= 0 {
 		return usageError(name + ": --timeout must be positive")
@@ -125,9 +136,11 @@ func command(ctx context.Context, args []string, stdout io.Writer, cfg update.Co
 		if !found.FileModified.IsZero() {
 			out.FileModified = found.FileModified.UTC().Format(time.RFC3339)
 		}
+		out.Via, out.Entry, out.Warning = found.Via, found.Entry, found.Warning
 		if *asJSON {
 			return printJSON(stdout, out)
 		}
+		warn(stderr, found.Warning)
 		_, err = fmt.Fprintln(stdout, describe(out.Token, out.CreatedAt, out.Version, out.VersionCode))
 		return err
 	}
@@ -139,6 +152,7 @@ func command(ctx context.Context, args []string, stdout io.Writer, cfg update.Co
 	if *asJSON {
 		return printJSON(stdout, res)
 	}
+	warn(stderr, res.Warning)
 	state := "unchanged: "
 	switch {
 	case res.Pending != "":
@@ -161,6 +175,16 @@ type latestOutput struct {
 	Version      string `json:"version"`
 	VersionCode  int    `json:"version_code"`
 	FileModified string `json:"file_modified,omitempty"`
+	Via          string `json:"via,omitempty"`
+	Entry        string `json:"entry,omitempty"`
+	Warning      string `json:"warning,omitempty"`
+}
+
+// warn prints a warning as one line, if there is one.
+func warn(stderr io.Writer, warning string) {
+	if warning != "" {
+		fmt.Fprintln(stderr, "limbus-token: warning: "+strings.Join(strings.Fields(warning), " "))
+	}
 }
 
 func describe(token, createdAt, version string, code int) string {
